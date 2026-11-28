@@ -64,6 +64,13 @@
 
 .site-nav-links { display: flex; align-items: center; gap: 0.55rem; }
 
+.action-arrow {
+  display: block;
+  width: 1em;
+  height: 1em;
+  flex: 0 0 auto;
+}
+
 .site-nav-link {
   display: inline-flex;
   align-items: center;
@@ -190,16 +197,17 @@
 .home-category-jump {
   display: inline-flex;
   align-items: center;
-  gap: 0.75rem;
+  gap: 0.35em;
   min-height: 44px;
   margin-top: 1.8rem;
   color: var(--primary);
   font-size: 0.97rem;
   font-weight: 700;
-  text-decoration: underline;
-  text-underline-offset: 5px;
 }
-.home-category-jump span { font-size: 1.3rem; text-decoration: none; }
+.home-category-jump .action-arrow { transform: rotate(90deg); }
+.home-category-jump > span,
+.home-browse-all > span,
+.home-categories-all > span { text-decoration: underline; text-underline-offset: 3px; }
 .home-category-jump:hover { color: var(--primary-hover); }
 
 .home-finder-card {
@@ -252,7 +260,6 @@
 .home-state-action { background: var(--primary); color: #fff; }
 .home-zip-submit:hover,
 .home-state-action:hover { background: var(--primary-hover); }
-.home-zip-submit span { font-size: 1.15rem; }
 .home-search-error { margin: 0.55rem 0 0; color: #a3261b; font-size: 0.87rem; line-height: 1.4; }
 .home-search-divider { display: flex; align-items: center; gap: 0.85rem; margin: 1rem 0; color: #687b6b; font-size: 0.82rem; }
 .home-search-divider::before,
@@ -261,7 +268,7 @@
 .home-location-action:hover:not(:disabled) { background: var(--primary-light); border-color: var(--primary); }
 .home-location-action:disabled { opacity: 0.7; cursor: wait; }
 .home-location-action svg { width: 18px; height: 18px; }
-.home-browse-all { display: inline-flex; align-items: center; gap: 0.45rem; min-height: 44px; margin-top: 0.8rem; color: var(--primary); font-size: 0.9rem; font-weight: 700; text-decoration: underline; text-underline-offset: 3px; }
+.home-browse-all { display: inline-flex; align-items: center; gap: 0.35em; min-height: 44px; margin-top: 0.8rem; color: var(--primary); font-size: 0.9rem; font-weight: 700; }
 .home-browse-all:hover { color: var(--primary-hover); }
 
 .home-categories { scroll-margin-top: 95px; padding: clamp(3rem, 5vw, 5rem) 1.5rem 5rem; }
@@ -269,7 +276,7 @@
 .home-categories-heading { display: flex; align-items: end; justify-content: space-between; gap: 1.25rem; margin-bottom: 1.65rem; }
 .home-categories-heading h2 { margin: 0 0 0.3rem; font-family: 'DM Serif Display', serif; font-size: clamp(1.9rem, 3vw, 2.55rem); font-weight: 400; letter-spacing: -0.02em; line-height: 1.15; }
 .home-categories-heading p { color: var(--muted); font-size: 0.98rem; }
-.home-categories-all { display: inline-flex; align-items: center; gap: 0.4rem; min-height: 44px; color: var(--primary); font-weight: 700; font-size: 0.94rem; white-space: nowrap; text-decoration: underline; text-underline-offset: 4px; }
+.home-categories-all { display: inline-flex; align-items: center; gap: 0.35em; min-height: 44px; color: var(--primary); font-weight: 700; font-size: 0.94rem; white-space: nowrap; }
 .home-categories-all:hover { color: var(--primary-hover); }
 .home-category-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0.9rem; }
 .home-category-card {
@@ -293,7 +300,7 @@
 .home-category-card:hover { transform: translateY(-3px); border-color: #a7c59c; background: #fbfef9; box-shadow: 0 9px 24px rgba(27, 70, 25, 0.1); }
 .home-category-icon { display: inline-flex; align-items: center; justify-content: center; width: 46px; height: 46px; border-radius: 13px; background: var(--primary-light); font-size: 1.42rem; line-height: 1; }
 .home-category-name { max-width: calc(100% - 1.25rem); font-size: 1.02rem; font-weight: 700; line-height: 1.3; overflow-wrap: anywhere; }
-.home-category-arrow { position: absolute; right: 1rem; bottom: 1rem; color: var(--primary); font-size: 1.15rem; }
+.home-category-card .action-arrow { position: absolute; right: 1rem; bottom: 1.25rem; color: var(--primary); }
 .home-category-state { display: flex; flex-direction: column; align-items: flex-start; justify-content: center; min-height: 180px; border: 1px solid #d8e5d4; border-radius: 18px; padding: 1.5rem; background: #fff; }
 .home-category-state .spinner { margin-bottom: 1rem; }
 .home-category-state h3 { margin-bottom: 0.35rem; font-size: 1.1rem; }

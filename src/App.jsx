@@ -542,6 +542,13 @@ function safeHttpUrl(raw) {
 }
 
 const Icon = {
+  forward: () => (
+    <svg className="action-arrow" width="16" height="16" viewBox="0 0 24 24"
+      fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round"
+      strokeLinejoin="round" aria-hidden="true" focusable="false">
+      <path d="M5 12h14m-7-7 7 7-7 7" />
+    </svg>
+  ),
   search: () => (
     <svg
       width="16"
@@ -863,7 +870,7 @@ function Nav() {
             className="site-nav-link site-nav-link-primary"
             aria-current={onSearch ? 'page' : undefined}
           >
-            Find activities <span aria-hidden="true">→</span>
+            Find activities <Icon.forward />
           </a>
           <a
             href="#/submit"
@@ -1052,7 +1059,7 @@ function Home() {
                 document.getElementById('home-categories')?.scrollIntoView({ behavior: prefersReducedMotion ? 'auto' : 'smooth', block: 'start' })
               }}
             >
-              Explore activity types <span aria-hidden="true">↓</span>
+              <span>Explore activity types</span><Icon.forward />
             </button>
           </div>
 
@@ -1075,7 +1082,7 @@ function Home() {
                   aria-invalid={zipError ? true : undefined}
                   aria-describedby={zipError ? 'home-zip-error' : undefined}
                 />
-                <button type="submit" className="home-zip-submit">Search by ZIP <span aria-hidden="true">→</span></button>
+                <button type="submit" className="home-zip-submit">Search by ZIP</button>
               </div>
               {zipError && <p id="home-zip-error" className="home-search-error" role="alert">{zipError}</p>}
             </form>
@@ -1090,7 +1097,7 @@ function Home() {
               <Icon.location /> {locLoading ? 'Finding your location…' : 'Use my location'}
             </button>
             {locError && <p id="home-loc-error" className="home-search-error" role="alert">{locError}</p>}
-            <a href="#/search" className="home-browse-all">Browse all activities <span aria-hidden="true">→</span></a>
+            <a href="#/search" className="home-browse-all"><span>Browse all activities</span><Icon.forward /></a>
           </div>
         </div>
       </section>
@@ -1102,7 +1109,7 @@ function Home() {
               <h2 id="home-categories-title" tabIndex="-1">Explore by activity type</h2>
               {activityCount > 0 && <p>{activityCount} {activityCount === 1 ? 'activity' : 'activities'} across Minnesota</p>}
             </div>
-            <a href="#/search" className="home-categories-all">View all activities <span aria-hidden="true">→</span></a>
+            <a href="#/search" className="home-categories-all"><span>View all activities</span><Icon.forward /></a>
           </div>
           {categoryStatus === 'loading' ? (
             <div className="home-category-state" role="status"><div className="spinner" aria-hidden="true" /><p>Loading activity types…</p></div>
@@ -1124,7 +1131,7 @@ function Home() {
                 >
                   <span className="home-category-icon" aria-hidden="true">{typeEmojis[type] || getCategoryEmoji(type)}</span>
                   <span className="home-category-name">{type}</span>
-                  <span className="home-category-arrow" aria-hidden="true">↗</span>
+                  <Icon.forward />
                 </button>
               ))}
             </div>
