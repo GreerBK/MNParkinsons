@@ -295,8 +295,10 @@ export async function visitorHash(env, request) {
 // Bounded so the whole run stays inside waitUntil's 30-second grace: no
 // flush starts after FLUSH_RUN_BUDGET_MS, and the purge (up to ~9 s: a gap,
 // the list, then paced deletes) may only ride on an early flush: one that
-// starts in the run's first ten seconds, so that the purge's own two-second
-// gap before its list does not make the run end any later than it used to.
+// starts in the run's first ten seconds. (Twelve, before the purge had its
+// two-second gap ahead of the list: the latest a run can end is where it
+// was. A run whose early flush carries the purge does end two seconds later
+// than it used to.)
 // Rows we give up on are picked up by the next request's flusher.
 const FLUSH_RUN_BUDGET_MS = 20000
 const PURGE_ALLOWED_UNTIL_MS = 10000

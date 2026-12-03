@@ -125,6 +125,31 @@ async function apiRequest(middleware, settle, n = 0) {
   await settle()
 }
 const sentAt = (air, began) => air.calls.map((call) => `${call.method}@${call.at - began}`)
+// The pretend Airtable has no API Log rows to list. This answers the
+// clean-up's list itself, with three rows old enough to delete.
+function oldRows(air) {
+  const pretend = globalThis.fetch
+  globalThis.fetch = (input, init = {}) => {
+    if ((init.method || 'GET').toUpperCase() !== 'GET') return pretend(input, init)
+    air.calls.push({ at: Date.now(), method: 'GET', table: LOG, url: new URL(String(input)), body: null, status: 200 })
+    return Promise.resolve(Response.json({ records: [{ id: 'recOLD1' }, { id: 'recOLD2' }, { id: 'recOLD3' }] }))
+  }
+}
+
+test('with no rate limit in the way, the log’s clean-up deletes the old rows its list found, two seconds after the list', async (t) => {
+  const { air, advance, settle } = setup(t)
+  const middleware = await load('functions/api/_middleware.js')
+  oldRows(air)
+  const began = Date.now()
+  await apiRequest(middleware, settle, 1)
+  await advance(30000, 50)
+  assert.deepEqual(
+    sentAt(air, began),
+    ['POST@4000', 'GET@6100', 'DELETE@8100'],
+    'the write, the list two seconds after its answer, the delete two seconds after the list'
+  )
+  assert.deepEqual(air.calls[2].url.searchParams.getAll('records[]'), ['recOLD1', 'recOLD2', 'recOLD3'], 'and the delete names the rows the list found')
+})
 
 test('the log’s clean-up does not list old rows when a rate limit was met while it waited', async (t) => {
   // The first write (4 s in) carries a clean-up, which waits two seconds
@@ -152,14 +177,7 @@ test('the log’s clean-up stops deleting when a rate limit is met between two o
   const middleware = await load('functions/api/_middleware.js')
   let writes = 0
   air.respond = (call) => (call.method === 'POST' && writes++ === 1 ? { status: 429 } : null)
-  // The pretend Airtable has no API Log rows to list: answer the list here,
-  // with three rows old enough to delete.
-  const pretend = globalThis.fetch
-  globalThis.fetch = (input, init = {}) => {
-    if ((init.method || 'GET').toUpperCase() !== 'GET') return pretend(input, init)
-    air.calls.push({ at: Date.now(), method: 'GET', table: LOG, url: new URL(String(input)), body: null, status: 200 })
-    return Promise.resolve(Response.json({ records: [{ id: 'recOLD1' }, { id: 'recOLD2' }, { id: 'recOLD3' }] }))
-  }
+  oldRows(air)
   const began = Date.now()
   await apiRequest(middleware, settle, 1)
   await advance(3000)
@@ -211,6 +229,31 @@ test('a write that starts eight seconds into its run still carries the clean-up'
   for (let n = 0; n < 11; n++) await apiRequest(middleware, settle, n)
   await advance(30000, 50)
   assert.deepEqual(sentAt(air, began), ['POST@4000', 'POST@8000', 'GET@10100'], 'two writes, and the list of old rows after the second')
+})
+
+test('a write that starts nine and a half seconds into its run still carries the clean-up', async (t) => {
+  // One request, then 25 more 2.5 s later. The first request's run writes 4 s
+  // in (ten rows; the answer takes a second and a half) and comes round again
+  // 9.5 s in. In between, 6.5 s in, a run of the later requests writes ten
+  // more. Six rows are left for the write 9.5 s in: it starts inside its
+  // run's first ten seconds, and on this draw it carries the clean-up.
+  const { air, advance, settle } = setup(t)
+  let draws = 0
+  Math.random.mock.mockImplementation(() => (draws++ < 2 ? 0.9 : 0))
+  const middleware = await load('functions/api/_middleware.js')
+  let writes = 0
+  air.respond = (call) => (call.method === 'POST' && writes++ === 0 ? { latency: 1500 } : null)
+  const began = Date.now()
+  await apiRequest(middleware, settle, 0)
+  await advance(2500)
+  for (let n = 1; n <= 25; n++) await apiRequest(middleware, settle, n)
+  await advance(30000, 50)
+  assert.deepEqual(
+    sentAt(air, began),
+    ['POST@4000', 'POST@6500', 'POST@9500', 'GET@11600'],
+    'three writes, and the list of old rows two seconds after the third is answered'
+  )
+  assert.equal(air.other.length, 26, 'every request is a log row')
 })
 
 test('the Submit form lets a room on one Wi-Fi address through, and typos do not use up the allowance', async (t) => {

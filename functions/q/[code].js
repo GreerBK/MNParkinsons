@@ -194,8 +194,11 @@ const REGISTER_SPREAD_MS = 2000
 // those two turns does not start: it could not make the row, and every scan
 // of the code that arrived meanwhile would be waiting on it and be given up
 // with it. It leaves the registering to a younger request. (Two turns are
-// enough only while Airtable answers in under half a second and the edge
-// cache at once: a request that starts with barely that much can still fail.)
+// enough only while Airtable answers in under half a second, the edge cache
+// at once, and no other call of this instance takes a turn in between: a
+// lookup or the registering of another new code, a scan write, this
+// request's own look for a row made elsewhere. A request that starts with
+// barely that much can still fail.)
 // What such a request can still use is a row somebody else has made; how far
 // it looks for one is said in createCode.
 const REGISTER_CALLS_MS = 1000
@@ -277,12 +280,12 @@ const memo = new Map() // code → { entry, at }: entry is { id, destination } o
 // leaves the gate for Airtable }
 const lookups = new Map()
 const creating = new Map() // code → when a create for it started
-// Codes whose registering request stood down (it ran out of time before it
+// Codes whose registering request stood down (its own time ran out before it
 // could make the row) and that nobody has started registering since. The scans
 // that were waiting for the row start over.
 const stoodDown = new Set()
 const ownClaims = new Map() // code → the time written on the "registering" mark this instance left
-const forgotten = new Map() // code → when a refused scan last made us doubt what we remember
+const forgotten = new Map() // code and refused row → when a scan refused for that row last made us forget what we remember
 const rechecked = new Map() // code → when a refused scan last sent a row we kept back to be asked about
 // How long such a start-time is believed. Past it, the request that began the
 // work is taken to have been cut off, and the next one starts over.
@@ -510,24 +513,30 @@ function isQrPath(pathname) {
 // ── Talking to Airtable ────────────────────────────────────────────────────
 
 // One Airtable call: through the gate, with a hard time limit. Never rejects.
-// Resolves to { status, sent, timedOut, body }.
+// Resolves to { status, sent, timedOut, body }, with `ranOut` when it was the
+// request's own end that stopped the call.
 //   sent false   nothing went out (rate-limit silence, too busy, out of time)
 //   status 0     it went out and no answer came back: the connection failed
 //                or (timedOut) our time limit passed. Airtable may or may not
 //                have acted on it.
+//   ranOut       not sent because the request had no half second left for it
+//                by its turn, or sent and cut off by the request's end (not
+//                by the limit on a single call)
 async function airtable(env, token, path, init, deadline) {
   const unsent = { status: 0, sent: false, timedOut: false, body: null }
+  const outOfTime = { ...unsent, ranOut: true }
   const asked = Date.now()
   if (asked < backoffUntil) return unsent // the base is rate limited: this route stays silent
   const turn = Math.max(asked, nextCallAt)
-  if (turn - asked > MAX_QUEUE_MS || turn + 500 > deadline) return unsent // too busy, or out of time: do without
+  if (turn - asked > MAX_QUEUE_MS) return unsent // too busy: do without
+  if (turn + 500 > deadline) return outOfTime // out of time: do without
   nextCallAt = turn + CALL_GAP_MS
   if (turn > asked) {
     await sleep(turn - asked)
     if (Date.now() < backoffUntil) return unsent
   }
   const limit = Math.min(AIRTABLE_TIMEOUT_MS, deadline - Date.now())
-  if (limit < 500) return unsent
+  if (limit < 500) return outOfTime
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), limit)
   try {
@@ -564,7 +573,8 @@ async function airtable(env, token, path, init, deadline) {
     return { status: res.status, sent: true, timedOut: false, body }
   } catch {
     lastBadAt = Date.now()
-    return { status: 0, sent: true, timedOut: controller.signal.aborted, body: null }
+    const timedOut = controller.signal.aborted
+    return { status: 0, sent: true, timedOut, ranOut: timedOut && limit < AIRTABLE_TIMEOUT_MS, body: null }
   } finally {
     clearTimeout(timer)
   }
@@ -576,12 +586,16 @@ const codeFormula = (code) => `LOWER(TRIM({${CODE_FIELD}}))='${code}'`
 // Rows of QR Codes matching `formula`, in one fixed order: by creation time
 // (Airtable gives it to the second), then by record ID. undefined when
 // Airtable could not be asked. The order is what matters: if a code ever has
-// two rows, every lookup on every instance settles on the same one.
-async function listCodes(env, formula, max, deadline) {
+// two rows, every lookup on every instance settles on the same one. `note`,
+// where a caller passes one, is told (`ranOut`) when it was the request's own
+// end that stopped the call.
+async function listCodes(env, formula, max, deadline, note) {
   const query = new URLSearchParams({ filterByFormula: formula, maxRecords: String(max) })
   query.append('fields[]', CODE_FIELD)
   query.append('fields[]', DESTINATION_FIELD)
-  const { status, body } = await airtable(env, env.AIRTABLE_PAT, `${CODES_TABLE_ID}?${query}`, {}, deadline)
+  const answer = await airtable(env, env.AIRTABLE_PAT, `${CODES_TABLE_ID}?${query}`, {}, deadline)
+  if (note && answer.ranOut) note.ranOut = true
+  const { status, body } = answer
   if (status !== 200 || !body || !Array.isArray(body.records)) return undefined
   return body.records
     .map((record) => ({
@@ -673,8 +687,11 @@ function rememberCode(context, code, entry, created = 0) {
 
 // A scan row for this code was refused. The usual reason is that the code's
 // row has been deleted and what we remember is out of date, so forget it and
-// let the next scan ask again. Once per FRESH_MS at most: if the refusal has
-// some other cause, asking Airtable on every scan would fix nothing.
+// let the next scan ask again. Once per FRESH_MS at most for each row that
+// scans are refused for: if the refusal has some other cause, asking Airtable
+// on every scan would fix nothing. (Per row, not per code: when the row that
+// took a deleted one's place is deleted in its turn, the scans refused for
+// it are news, and must not wait out the first one's five minutes.)
 // `refusedId` is the row the refused scan pointed at. If what we remember is
 // already another row, it was learned after that scan was buffered, and the
 // refusal says nothing about it: it is kept, to redirect with. But a row that
@@ -689,16 +706,22 @@ function rememberCode(context, code, entry, created = 0) {
 // is replaced by this older one until the next question to Airtable is
 // answered.) All that once per FRESH_MS too, and on a stamp of its own: a
 // later refusal of the kept row itself must still be able to forget it.
+// And not for a row whose trust is over within seconds anyway (a row learned
+// when it was seconds old, see YOUNG_ROW_MS; or any row at the end of its
+// five minutes): it is asked about again by then as it is. Asking now would
+// only bring that question forward, to a moment from which the answer may
+// stand for five minutes, and the next change to the row would wait those
+// out. The stamp is kept for a row that is believed for longer.
 async function doubtCode(code, refusedId) {
   const now = Date.now()
   const known = memo.get(code)
   if (refusedId && known && known.entry && known.entry.id !== refusedId) {
+    if (known.at + (known.life || FRESH_MS) - now <= YOUNG_ROW_MS + YOUNG_SPREAD_MS) return
     const again = rechecked.get(code)
     if (again && now - again < FRESH_MS) return
     rechecked.delete(code)
     rechecked.set(code, now)
     if (rechecked.size > MEMO_MAX) rechecked.delete(rechecked.keys().next().value)
-    if (!isFresh(known, now)) return // not believed without asking as it is
     // The same answer, as old as it was, but no longer believed without asking.
     memoSet(code, known.entry, known.at, DOUBTED_MS)
     try {
@@ -708,10 +731,11 @@ async function doubtCode(code, refusedId) {
     }
     return
   }
-  const last = forgotten.get(code)
+  const stamp = `${code} ${refusedId || ''}`
+  const last = forgotten.get(stamp)
   if (last && now - last < FRESH_MS) return
-  forgotten.delete(code)
-  forgotten.set(code, now)
+  forgotten.delete(stamp)
+  forgotten.set(stamp, now)
   if (forgotten.size > MEMO_MAX) forgotten.delete(forgotten.keys().next().value)
   memo.delete(code)
   try {
@@ -799,13 +823,15 @@ async function findOut(context, code, person, deadline) {
 // every HANDOVER_MS however long Airtable stays silent, and a base that is
 // slow to wake is asked once, or twice if it takes longer than that. No
 // request asks twice, and none asks in its last five seconds, so a code stops
-// costing lookups within 22 seconds of its last scan. Until then a silent
-// Airtable costs it one every HANDOVER_MS. (So two or more codes that people
-// keep scanning through a long silence spend the ration faster than it
-// refills, and go on doing so for a while after the last of them. Somebody
-// who then scans another code for the first time, just as Airtable is well
-// again, lands on the home page; the busy codes come back one every few
-// seconds.)
+// costing lookups within 22 seconds of its last scan. (One exception: the
+// single read a request that was registering a code makes when its time runs
+// out, about a second before its end. See rowMadeElsewhere.) Until then a
+// silent Airtable costs it one every HANDOVER_MS. (So two or more codes that
+// people keep scanning through a long silence spend the ration faster than
+// it refills, and go on doing so for a while after the last of them.
+// Somebody who then scans another code for the first time, just as Airtable
+// is well again, lands on the home page; the busy codes come back one every
+// few seconds.)
 function askAirtable(context, code, person, deadline) {
   const now = Date.now()
   let flight = lookups.get(code)
@@ -866,7 +892,9 @@ async function follow(flights, code, since, until, needRow) {
     const known = memo.get(code)
     if (known && known.at >= since && (known.entry || !needRow)) return known.entry
     if (!flights.has(code)) break // whoever was working on it finished without an answer
-    await sleep(POLL_MS)
+    // (Not past `until`: a wait that ends with the request's own time must
+    // not keep the request a poll longer.)
+    await sleep(Math.min(POLL_MS, until - Date.now()))
   }
   // One last look: an answer that landed during the final sleep must not be
   // missed, or a scan gives up on a question that was in fact answered.
@@ -900,16 +928,21 @@ async function createCode(context, code, deadline) {
       const row = await follow(creating, code, flight, Math.min(deadline, flight + CREATE_STALE_MS), true)
       if (row) return row.id
       // No row. If the request that was registering the code stood down (its
-      // own time ran out before it could make the row; it made none, and left
-      // no mark for other instances to wait on), this scan has time of its
-      // own and starts over as if it had just arrived. The first to do so
-      // registers the code; any other finds that one at it (`next`) and waits
-      // on it instead. A registration that fails for any other reason is not
-      // tried again by the scans that waited on it: in an outage every
-      // attempt is an Airtable call that fails.
+      // own time ran out before it could make the row), this scan has time
+      // of its own and starts over as if it had just arrived. The first to do
+      // so registers the code; any other finds that one at it (`next`) and
+      // waits on it instead. A registration that fails for any other reason
+      // (Airtable refuses, fails or does not answer in eight seconds; a
+      // ration; the day's ceiling) is not tried again by the scans that
+      // waited on it: in an outage every attempt is an Airtable call that
+      // fails.
       const next = creating.get(code)
-      if (stoodDown.has(code) || (next && next !== flight)) return await createCode(context, code, deadline)
-      return ''
+      if (!stoodDown.has(code) && !(next && next !== flight)) return ''
+      // Not once this scan's own time is up: there is nothing left to start
+      // over for. (A backstop as well: whatever state this finds, it cannot
+      // come round again without time passing.)
+      if (Date.now() >= deadline) return ''
+      return await createCode(context, code, deadline)
     }
     if (now < backoffUntil) return ''
     if (now < ceilingUntil) {
@@ -921,24 +954,38 @@ async function createCode(context, code, deadline) {
     const pause = Math.floor(Math.random() * REGISTER_SPREAD_MS)
     if (deadline - now < pause + REGISTER_CALLS_MS) {
       // Too late to make the row (see REGISTER_CALLS_MS). A row somebody else
-      // has made will still do: one this instance has learned of since this
-      // scan was told there is none, one the edge cache holds, or the row of
-      // another instance that is registering the code at this very moment,
-      // if there is time to wait for it (awaitClaim waits only while a second
-      // and a half is left). Not under a `creating` record: nobody on this
-      // instance is to wait on a request that is leaving. And without a call
-      // to Airtable: it could take the gate's turn just ahead of the younger
-      // request that is registering the code, and cost that one, and
-      // everybody waiting on it, the row. So a row that is in Airtable but
-      // not yet in this data centre's edge cache is missed here, and this one
-      // scan is counted in a note.
-      const known = memo.get(code)
-      if (known && known.entry && isFresh(known, now)) return known.entry.id
+      // has made will still do, however this instance comes to remember it.
+      // (This scan was told there is no row, so a row in memory was learned
+      // since.) It may be there already. The edge cache may hold it. Another
+      // instance may be registering the code at this very moment (awaitClaim
+      // waits for that only while a second and a half is left). Or a younger
+      // scan on this instance may register it. Not under a `creating` record:
+      // nobody on this instance is to wait on a request that is leaving. And
+      // without a call to Airtable: it could take the gate's turn just ahead
+      // of the younger request that is registering the code, and cost that
+      // one, and everybody waiting on it, the row. So a row that is in
+      // Airtable but not yet in this data centre's edge cache is not found by
+      // this request itself; if nobody on this instance finds it in time,
+      // this one scan is counted in a note.
+      const held = () => {
+        const known = memo.get(code)
+        return known && known.entry ? known.entry.id : ''
+      }
+      if (held()) return held()
       // awaitClaim reads the edge cache twice, and a cache that has stopped
       // answering is given EDGE_WAIT_MS each time: not with less than that.
-      if (deadline - now < 2 * EDGE_WAIT_MS) return ''
-      const theirs = await awaitClaim(code, deadline)
-      return theirs ? theirs.id : ''
+      // (A row it finds, it remembers.)
+      if (deadline - now >= 2 * EDGE_WAIT_MS) await awaitClaim(code, deadline)
+      // A younger scan on this instance that heard "no such code" in the same
+      // moment starts registering within a poll or two: wait for that
+      // registration to appear, and then on it like any other scan, for what
+      // is left of this one's life. (A registration that finds the row in the
+      // edge cache is over within the poll, which is why the row in memory is
+      // what is looked for.)
+      for (let i = 0; i < 2 && !creating.has(code) && !held() && Date.now() + POLL_MS < deadline; i++) await sleep(POLL_MS)
+      const under = creating.get(code)
+      if (under) await follow(creating, code, 0, Math.min(deadline, under + CREATE_STALE_MS), true)
+      return held()
     }
     expire(creating, CREATE_STALE_MS, now)
     creating.set(code, now)
@@ -958,16 +1005,22 @@ async function createCode(context, code, deadline) {
         // otherwise stand down, so that the scans waiting on this request
         // start over while they have time of their own.
         const id = await rowMadeElsewhere(context, code, pause, deadline)
-        if (!id) {
-          stoodDown.add(code)
-          if (stoodDown.size > MEMO_MAX) stoodDown.delete(stoodDown.values().next().value)
-        }
+        if (!id) standDown(code, now)
         return id
       }
       if (Date.now() < backoffUntil || !take(createRation, Date.now())) return ''
       leaveClaim(context, code)
       if (pause > 0) await sleep(pause)
-      return await createRow(context, code, deadline)
+      const note = {}
+      const id = await createRow(context, code, deadline, note)
+      // The same when the row could not be made because this request's time
+      // ran out under it: a call of the registering had no turn left before
+      // the request's end (another call of this instance took one, or
+      // Airtable was slow), or was sent and cut off by it. The scans waiting
+      // have time of their own. (In a rate-limit silence they start over
+      // and stop at once, like any scan of a new code.)
+      if (!id && note.ranOut) standDown(code, now)
+      return id
     } finally {
       if (creating.get(code) === now) creating.delete(code)
     }
@@ -975,6 +1028,18 @@ async function createCode(context, code, deadline) {
     console.warn('qr code create failed', err && err.message)
     return ''
   }
+}
+
+// The request that has been registering `code` since `began` gives it up for
+// want of time of its own: the scans that were waiting on it start over (see
+// createCode). Only while it is still the code's registration on record. One
+// that has been taken for dead (CREATE_STALE_MS) has nobody waiting on it any
+// more; its stand-down would sit beside a newer registration's record, and
+// send the scans waiting on that one round again if it failed.
+function standDown(code, began) {
+  if (creating.get(code) !== began) return
+  stoodDown.add(code)
+  if (stoodDown.size > MEMO_MAX) stoodDown.delete(stoodDown.values().next().value)
 }
 
 // For the request that was registering a code and has run out of time to make
@@ -1007,8 +1072,10 @@ function doubtNoSuchCode(code) {
 // The mark an instance leaves in the edge cache while it registers a code.
 // Like everything shared here it is a time that expires, not a flag; and it
 // is only a courtesy: instances that arrive in the same instant, or in
-// different data centres, never see each other's mark, and the twin rule in
-// createRow covers them.
+// different data centres, never see each other's mark, and neither do two
+// that stop waiting on the same mark together (each reads it once, and
+// leaves its own only after the wait). The twin rule in createRow covers
+// them all.
 const claimKeyFor = (code) => `https://qr-lookup.invalid/v2/registering/${code}`
 
 function leaveClaim(context, code) {
@@ -1061,7 +1128,9 @@ async function awaitClaim(code, deadline) {
   }
 }
 
-async function createRow(context, code, deadline) {
+// `note.ranOut` is set when the row was not made because the request's own time
+// ran out under one of the calls that make it (see airtable).
+async function createRow(context, code, deadline, note = {}) {
   const { env } = context
   // One read answers two questions. Does the row exist after all? ("No such
   // code" may have been a remembered answer, and another instance may have
@@ -1071,13 +1140,13 @@ async function createRow(context, code, deadline) {
   // close count, not an exact one: instances that check at the same moment
   // can each add a row.
   const recently = `DATETIME_DIFF(NOW(),CREATED_TIME(),'hours')<24`
-  const seen = await listCodes(env, `OR(${codeFormula(code)},${recently})`, 100, deadline)
+  const seen = await listCodes(env, `OR(${codeFormula(code)},${recently})`, 100, deadline, note)
   if (!seen) return ''
   let existing = seen.find((row) => row.code === code)
   if (!existing && seen.length >= 100) {
     // The list is cut at 100 rows. On a day with that many new rows (an
     // import, say) the code's own row may be past the cut: ask for it alone.
-    const own = await listCodes(env, codeFormula(code), CODE_ROWS_MAX, deadline)
+    const own = await listCodes(env, codeFormula(code), CODE_ROWS_MAX, deadline, note)
     if (!own) return ''
     existing = own[0]
   }
@@ -1092,8 +1161,12 @@ async function createRow(context, code, deadline) {
     return ''
   }
 
-  const post = (fields) =>
-    airtable(env, env.AIRTABLE_WRITE_PAT, CODES_TABLE_ID, { method: 'POST', body: JSON.stringify({ fields }) }, deadline)
+  const post = async (fields) => {
+    const init = { method: 'POST', body: JSON.stringify({ fields }) }
+    const answer = await airtable(env, env.AIRTABLE_WRITE_PAT, CODES_TABLE_ID, init, deadline)
+    if (answer.ranOut) note.ranOut = true
+    return answer
+  }
   let made = await post({
     [NAME_FIELD]: code,
     [CODE_FIELD]: code,
