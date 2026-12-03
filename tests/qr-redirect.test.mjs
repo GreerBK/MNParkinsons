@@ -1309,17 +1309,20 @@ test('a remembered code whose row was replaced: the scans waiting on a lookup ar
   }
   // The answer arrives long after they have gone, while their requests can
   // still write. The three scans that were waiting on somebody else's lookup
-  // get it. The two whose own lookup was lost had settled for the row they
-  // remembered: those rows are refused, and the scans are owned up to.
+  // get it. The first person's own lookup was lost before it came: that scan
+  // had settled for the row it remembered, its row is refused, and it is
+  // owned up to. The second asker's lookup is lost four seconds after the
+  // answer, so that scan uses the answer too (the refusal of the first one's
+  // row, in between, does not wipe it: see the seventh-pass tests below).
   await advance(33000)
   const onNewRow = () => air.scans.filter((row) => (row.fields['QR Code'] || [])[0] === fresh.id).length
-  assert.equal(onNewRow(), 3, 'the three that were waiting are counted against the row that exists now')
+  assert.equal(onNewRow(), 4, 'the three that were waiting, and the second asker, are counted against the row that exists now')
   const later = visit(route, 'poster', { ip: ip(9) })
   await advance(1000)
   assert.equal(await where(later), 'https://mnparkinsons.org/?src=poster#/new')
   await advance(30000)
-  assert.equal(onNewRow(), 4, 'and so is the later scan')
-  assert.equal(noted(air), 2, 'the other two are in a NOT RECORDED row')
+  assert.equal(onNewRow(), 5, 'and so is the later scan')
+  assert.equal(noted(air), 1, 'the first asker is in a NOT RECORDED row')
 })
 
 test('a writer with no time left for another write lets go at once', async (t) => {
@@ -1351,8 +1354,8 @@ test('a writer with no time left for another write lets go at once', async (t) =
 
 // ── Found by the check of the sixth pass ───────────────────────────────────
 
-// Three codes, each scanned twice in the first second of a 14-second silence
-// and then by nobody. Returns just after Airtable is well again.
+// Three codes, each scanned twice, a second apart, as a 14-second silence
+// begins, and then by nobody. Returns just after Airtable is well again.
 async function pairsInASilence(t) {
   const { air, advance } = setup(t)
   const route = await load(Q)
@@ -1417,8 +1420,8 @@ test('in a total Airtable silence, a quick burst on a remembered code costs one 
   // one's own lookup times out after eight seconds; that scan settles for the
   // row it remembers, and its row goes out alone, into the silence. That one
   // lost write is what holds the other seven rows back until Airtable answers
-  // again. (When the first scan waited as long as the rest, all the rows left
-  // together in one write, and the silence took them all.)
+  // again. (When the first scan waited as long as the rest, most of the rows
+  // left together in one write, and the silence took them.)
   const wellFrom = Date.now() + 30000
   air.respond = () => (Date.now() < wellFrom ? { hang: true } : null)
   const people = []
@@ -1580,6 +1583,435 @@ test('a scan waiting for a new code’s row takes a last look when its wait ends
   await advance(30000, 50)
   const cities = stored(air).map((row) => row.fields.City).sort()
   assert.deepEqual(cities, ['creator', 'later', 'waiting'], `the waiting scan is counted too; noted ${noted(air)}`)
+})
+
+// ── Found by the check of the seventh pass ─────────────────────────────────
+
+const from = (city) => ({ city, region: 'Minnesota', country: 'US' })
+// A lookup of one code, as opposed to the listing of the table that is made
+// before a row is created (which names the code too).
+const lookupOf = (code) => (call) =>
+  call.table === CODES && call.method === 'GET' && call.url.searchParams.get('filterByFormula') === `LOWER(TRIM({Code}))='${code}'`
+
+// A brand-new code scanned by one person a second. No lookup is answered for
+// the first thirty seconds, and the first one sent after that takes four
+// seconds, as a waking base does. So "no such code" reaches the scan that
+// asked 36 s in, when its request has one second left. `random` sets the
+// pause that scan would take before registering (up to two seconds). From the
+// person numbered `slowCacheFrom` on, the edge cache takes a tenth of a second
+// over every read. Returns a second after the last of `count` people.
+async function newCodeInASilence(t, { random, count, slowCacheFrom = -1 }) {
+  const { air, cache, advance, settle } = setup(t)
+  Math.random.mock.mockImplementation(() => random)
+  const route = await load(Q)
+  const began = Date.now()
+  let woken = false
+  air.respond = (call) => {
+    if (call.table !== CODES || call.method !== 'GET') return null
+    if (Date.now() - began < 30000) return { hang: true }
+    if (woken) return null
+    woken = true
+    return { latency: 4000 }
+  }
+  const people = []
+  for (let n = 0; n < count; n++) {
+    if (n === slowCacheFrom) cache.delay = 100
+    people.push(visit(route, 'gala', { ip: ip(n), cf: from(`p${n}`) }))
+    await settle()
+    await advance(1000, 50)
+  }
+  return { air, advance, settle, route, people }
+}
+
+// The pause would be 0.74 s, and making the row takes two calls after it: more
+// than the second that scan has left. If it starts anyway, everybody who
+// scanned in the meantime waits on it and is given up with it, most of their
+// own time unused. It must leave the registering to a younger scan. And it
+// must do so before it asks the edge cache whether another instance is at
+// work on the code: on a day when the cache is slow to answer, everybody who
+// came to register the code during that question would already be waiting on
+// the request that is about to give up.
+for (const [when, slowCacheFrom] of [
+  ['', -1],
+  [' (the edge cache takes a tenth of a second to answer)', 35],
+]) {
+  test(`a request with too little time left does not start registering a new code, so the scans behind it are stored${when}`, async (t) => {
+    const { air, advance, route, people } = await newCodeInASilence(t, { random: 0.37, count: 40, slowCacheFrom })
+    await advance(60000, 250)
+    visit(route, 'gala', { ip: ip(900), cf: from('later') }) // somebody comes by and writes what is waiting or owed
+    await advance(40000, 250)
+    assert.equal(air.rowsFor('gala').length, 1, 'one row was made')
+    const counted = stored(air).map((row) => row.fields.City)
+    // Everyone whose request still had four seconds or more when the answer came.
+    const missed = people.map((person, n) => `p${n}`).slice(13).filter((tag) => !counted.includes(tag))
+    assert.deepEqual(missed, [], `stored ${counted.length - 1} of ${people.length}; noted ${noted(air)}`)
+    assert.equal(new Set(counted).size, counted.length, 'nothing twice')
+    assert.equal(counted.length - 1 + noted(air), people.length, 'and the scans that ran out of time are owned up to')
+  })
+}
+
+test('a request that learns too late that a code is new is over when its time is up', async (t) => {
+  // The same, with the longest pause there is: two seconds. The scan that
+  // hears "no such code" with a second left must not sit that pause out, a
+  // second past its request's time.
+  const { advance, settle, people } = await newCodeInASilence(t, { random: 0.999, count: 37 })
+  await advance(100) // 37.1 s in; the scan that asked began at 10 s
+  let over = false
+  Promise.all(people[10].background).then(() => (over = true))
+  await settle()
+  assert.ok(over, 'its request is over when its 27 seconds are')
+})
+
+// A brand-new code. Newcomers ask about it every four seconds and are cut off.
+// The old request (began 2.2 s in, so its time is up 29.2 s in) asks 24.2 s
+// in, with five seconds left, and hears "no such code" `answerAfter` ms later.
+// `random` sets the pause it would take before registering (a number, or a
+// function for a draw that changes). Returns 20 s in.
+const REGISTERING = 'https://qr-lookup.invalid/v2/registering/gala'
+async function newCodeLearnedLate(t, { answerAfter, random = 0 }) {
+  const { air, cache, advance, settle } = setup(t)
+  Math.random.mock.mockImplementation(typeof random === 'function' ? random : () => random)
+  const route = await load(Q)
+  const began = Date.now()
+  const lookup = lookupOf('gala')
+  let answered = false
+  air.respond = (call) => {
+    if (!lookup(call) || answered) return null
+    if (Date.now() - began <= 20000) return { hang: true, deaf: true }
+    answered = true
+    return { latency: answerAfter }
+  }
+  let old
+  for (let n = 0; n <= 5; n++) {
+    visit(route, 'gala', { ip: ip(100 + n) })
+    await settle()
+    if (n === 0) {
+      await advance(2200)
+      old = visit(route, 'gala', { ip: ip(1), cf: from('old') })
+      await settle()
+      await advance(1800)
+    } else if (n < 5) {
+      await advance(4000)
+    }
+  }
+  // The calls that registering a code makes: a listing of the table, then the new row.
+  const registering = () =>
+    air.calls.filter((call) => call.table === CODES && !lookup(call)).map((call) => `${call.method}@${call.at - began}`)
+  return { air, cache, advance, settle, route, began, old, lookup, registering }
+}
+
+test('a request that hears with exactly a second left that a code is new still registers it', async (t) => {
+  // Heard 28.2 s in, and no pause to take. The two calls just fit: the table
+  // is listed at once and the row is asked for half a second later, with the
+  // half second every call must be given.
+  const { air, advance, route, began, lookup, registering } = await newCodeLearnedLate(t, { answerAfter: 4000 })
+  await advance(9300) // 29.3 s in: the old request's time was up at 29.2 s
+  assert.deepEqual(air.calls.filter(lookup).map((call) => call.at - began), [0, 4000, 8000, 12000, 16000, 20000, 24200], 'the old request asked at 24.2 s')
+  assert.deepEqual(registering(), ['GET@28200', 'POST@28700'], 'the table was listed at once, and the row asked for half a second later')
+  assert.equal(air.rowsFor('gala').length, 1, 'the row was made')
+  visit(route, 'gala', { ip: ip(3), cf: from('later') }) // somebody comes by and writes what is waiting
+  await advance(30000, 50)
+  const cities = stored(air).map((row) => row.fields.City)
+  assert.ok(cities.includes('old'), `the old scan is stored by the next request; stored ${cities}; noted ${noted(air)}`)
+})
+
+test('the pause a request has checked its time against is the pause it takes', async (t) => {
+  // "No such code" is heard 27.7 s in, with a second and a half left. The
+  // first draw makes the pause 0.2 s, which fits. Every later draw is the
+  // longest pause there is, two seconds: a second draw for the pause itself
+  // would sleep past the end of the request, and the code would not be
+  // registered. (No other random draw is made on the way: none of these
+  // requests has anything to write yet.)
+  let draws = 0
+  const { air, advance, registering } = await newCodeLearnedLate(t, { answerAfter: 3500, random: () => (draws++ === 0 ? 0.1 : 0.999) })
+  await advance(9300) // 29.3 s in: the old request's time was up at 29.2 s
+  assert.deepEqual(registering(), ['GET@27900', 'POST@28400'], 'the code was registered after a pause of 0.2 s')
+  assert.equal(air.rowsFor('gala').length, 1, 'the row was made')
+})
+
+test('a request that hears with less than a second left that a code is new leaves it to the next scan', async (t) => {
+  // Heard 28.25 s in: 950 ms left. The table could still be listed, but the
+  // row could not be asked for. Starting would spend one of the instance's
+  // five registrations and leave a "registering" mark that makes other
+  // instances wait, for a row that cannot come.
+  const { air, cache, advance, route, registering } = await newCodeLearnedLate(t, { answerAfter: 4050 })
+  await advance(9300) // 29.3 s in
+  assert.deepEqual(registering(), [], 'the table was not listed and no row was asked for')
+  assert.equal(cache.stored.has(REGISTERING), false, 'no “registering” mark was left')
+  visit(route, 'gala', { ip: ip(3), cf: from('later') })
+  await advance(30000, 50)
+  assert.equal(air.rowsFor('gala').length, 1, 'the next scan registers the code')
+  assert.deepEqual(stored(air).map((row) => row.fields.City), ['later'], 'and is counted')
+  assert.equal(noted(air), 1, 'the old scan is owned up to')
+})
+
+test('a request whose time ran out while it waited for another instance’s row does not start registering either', async (t) => {
+  // "No such code" is heard 26.2 s in: three seconds left, enough for the
+  // pause (one second here) and the two calls. But another instance left its
+  // "registering" mark a moment ago, so the old request first waits for that
+  // instance's row, until 28.2 s in. None has come, and with one second left
+  // it can no longer register the code itself. It must not leave a mark of
+  // its own for other instances to wait on.
+  const { air, cache, advance, settle, began, old, lookup, registering } = await newCodeLearnedLate(t, { answerAfter: 2000, random: 0.5 })
+  await advance(6000) // 26 s in
+  const theirs = Date.now()
+  await cache.put(REGISTERING, Response.json({ at: theirs }, { headers: { 'Cache-Control': 'public, max-age=10' } }))
+  await advance(3300) // 29.3 s in: the old request's time was up at 29.2 s
+  assert.deepEqual(air.calls.filter(lookup).map((call) => call.at - began), [0, 4000, 8000, 12000, 16000, 20000, 24200], 'the old request asked at 24.2 s')
+  assert.equal(JSON.parse(Buffer.from(cache.stored.get(REGISTERING).body).toString()).at, theirs, 'the mark is still the other instance’s')
+  assert.deepEqual(registering(), [], 'and nothing was sent to register the code')
+  let over = false
+  Promise.all(old.background).then(() => (over = true))
+  await settle()
+  assert.ok(over, 'the old request is over')
+})
+
+test('a refused scan of a replaced row does not make the route forget the new row it has learned since', async (t) => {
+  const { air, advance } = setup(t)
+  const route = await load(Q)
+  const old = air.addCode('poster', { destination: '#/old' })
+  visit(route, 'poster', { ip: ip(0) })
+  await advance(4000)
+  await advance(6 * 60000, 1000) // remembered, but no longer fresh
+  air.codes = air.codes.filter((row) => row !== old)
+  const fresh = air.addCode('poster', { destination: '#/new' })
+  // The first person's lookup is dropped, so that scan settles for the row it
+  // remembers. The next person's, a moment later, is answered: the new row.
+  let lookups = 0
+  air.respond = (call) => (call.table === CODES && lookups++ === 0 ? { error: true } : null)
+  const first = visit(route, 'poster', { ip: ip(1) })
+  await advance(300)
+  const second = visit(route, 'poster', { ip: ip(2) })
+  await advance(1000)
+  assert.equal(await where(first), 'https://mnparkinsons.org/?src=poster#/old')
+  assert.equal(await where(second), 'https://mnparkinsons.org/?src=poster#/new')
+  // The first scan's row is refused a couple of seconds later. That says
+  // nothing about the row learned since, which must still be remembered when
+  // Airtable then stops answering lookups.
+  await advance(9000)
+  assert.equal(air.sent('POST', SCANS).filter((call) => call.status === 422).length, 2, 'refused in the batch, then alone')
+  air.respond = (call) => (call.table === CODES ? { hang: true } : null)
+  const asked = air.count('GET', CODES)
+  const third = visit(route, 'poster', { ip: ip(3) })
+  await advance(50)
+  assert.ok(third.done, 'the next person is sent on at once')
+  assert.equal(await where(third), 'https://mnparkinsons.org/?src=poster#/new')
+  assert.equal(air.count('GET', CODES), asked, 'without asking Airtable again')
+  await advance(30000)
+  const onNewRow = air.scans.filter((row) => (row.fields['QR Code'] || [])[0] === fresh.id).length
+  assert.equal(onNewRow, 2, 'the second and third scans are counted against the new row')
+  assert.equal(noted(air), 1, 'the first is in a NOT RECORDED row')
+})
+
+test('rows a cut-off write run was holding are owned up to by the next request of any kind', async (t) => {
+  const { air, advance } = setup(t)
+  const route = await load(Q)
+  air.addCode('poster')
+  let cutOff = 1
+  // The first write never settles and cannot be cancelled: what a request
+  // looks like after Cloudflare has stopped running its background work.
+  air.respond = (call) => (call.table === SCANS && cutOff-- > 0 ? { hang: true, deaf: true } : null)
+  visit(route, 'poster', { ip: ip(1) })
+  await advance(60000)
+  assert.equal(air.scans.length, 0, 'nothing was written, and nothing is owned up to yet')
+  // Nobody scans again. A chat app fetches the link to build a preview: not a
+  // person, so it brings no scan of its own to write.
+  const preview = visit(route, 'poster', { ua: 'WhatsApp/2.23.20.0', ip: ip(2) })
+  await advance(20000)
+  assert.equal(await where(preview), 'https://mnparkinsons.org/?src=poster')
+  assert.equal(stored(air).length, 0, 'the preview is not counted')
+  assert.equal(noted(air), 1, 'the row the cut-off run was holding is owned up to')
+})
+
+test('a request whose scan is given up shortly before its time is up is over then, not a pooling delay later', async (t) => {
+  const { air, advance, settle } = setup(t)
+  const route = await load(Q)
+  air.addCode('poster', { destination: '#/submit' })
+  // Six people scan at once and ask in turn, four seconds apart. Five lookups
+  // hang. The sixth, sent 20.05 s in, is answered with a server error 5.55 s
+  // later: 25.6 s in, 1.4 s before the requests' time is up. (In the test
+  // further up where the lookup ends with the request's time, the scan is
+  // given up in the very millisecond the time is up, and there waiting for
+  // the end and leaving at once look the same.)
+  const began = Date.now()
+  let lookups = 0
+  air.respond = (call) => (call.table === CODES ? (++lookups === 6 ? { status: 500, latency: 5550 } : { hang: true }) : null)
+  const people = []
+  for (let n = 1; n <= 6; n++) people.push(visit(route, 'poster', { ip: ip(n) }))
+  await advance(25650)
+  const sixth = air.sent('GET', CODES).slice(5).map((call) => `${call.at - began}:${call.status}`)
+  assert.deepEqual(sixth, ['20050:500'], 'the sixth lookup failed 25.6 s in')
+  let over = false
+  Promise.all(people.flatMap((person) => person.background)).then(() => (over = true))
+  await settle()
+  assert.ok(over, 'every request is over once its scan is given up')
+})
+
+test('a scan that gets its row as its request’s time ends leaves the row for the next request, and the request is over then', async (t) => {
+  const { air, advance, settle } = setup(t)
+  const route = await load(Q)
+  // The timetable of the "last look" test above: the new code's row is made
+  // 26.95 s in. Both scans then have a row to write and no time to write it.
+  let gets = 0
+  let posts = 0
+  air.respond = (call) => {
+    if (call.table !== CODES) return null
+    if (call.method === 'GET') return [{ latency: 3200 }, { latency: 7950 }][gets++] || null
+    return [{ status: 422, latency: 7950 }, { latency: 7850 }][posts++] || null
+  }
+  const began = Date.now()
+  const people = []
+  people.push(visit(route, 'gala', { ip: ip(1), cf: from('creator') }))
+  await settle()
+  people.push(visit(route, 'gala', { ip: ip(2), cf: from('waiting') }))
+  await settle()
+  await advance(27100, 50)
+  const made = air.rowsFor('gala')
+  assert.equal(made.length, 1, 'the row was made')
+  assert.equal(made[0].created - began, 26950, 'at 26.95 s')
+  let over = false
+  Promise.all(people.flatMap((person) => person.background)).then(() => (over = true))
+  await settle()
+  assert.ok(over, 'both requests are over when their 27 seconds are')
+  visit(route, 'gala', { ip: ip(3), cf: from('later') }) // somebody comes by and writes what is waiting
+  await advance(30000, 50)
+  const cities = stored(air).map((row) => row.fields.City).sort()
+  assert.deepEqual(cities, ['creator', 'later', 'waiting'], 'and both scans are stored by the next request')
+})
+
+test('a lookup that fails does not fall back on an old “no such code” and start registering the code', async (t) => {
+  const { air, cache, advance } = setup(t)
+  const route = await load(Q)
+  // A crawler asks for a code that has no row. It is remembered as "no such
+  // code" for a minute.
+  const robot = visit(route, 'ghost', { ua: 'Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)' })
+  await advance(1000)
+  assert.equal(await where(robot), HOME)
+  assert.equal(air.count('GET', CODES), 1)
+  assert.equal(air.rowsFor('ghost').length, 0, 'a crawler does not register a code')
+  await advance(2 * 60000, 1000) // two minutes later that memory is stale
+  air.respond = (call) => (call.table === CODES ? { status: 500 } : null) // and Airtable is failing
+  const person = visit(route, 'ghost', { ip: ip(1) })
+  await advance(8000)
+  assert.equal(await where(person), 'https://mnparkinsons.org/?src=ghost')
+  assert.equal(air.count('GET', CODES), 2, 'one lookup for the person, and no listing of the table to register the code')
+  assert.equal(cache.stored.has('https://qr-lookup.invalid/v2/registering/ghost'), false, 'no “registering” mark was left')
+  await advance(11 * 60000, 1000)
+  air.respond = null
+  visit(route, 'ghost', { ip: ip(2) }) // Airtable is well again: this scan registers the code and writes the note
+  await advance(30000)
+  assert.equal(noted(air), 1, 'the scan made during the outage is owned up to')
+})
+
+test('a scan whose own lookup was lost is still counted when somebody else learns that the code is new', async (t) => {
+  const { air, advance, settle } = setup(t)
+  const route = await load(Q)
+  // A brand-new code and a slow Airtable. The first scanner's lookup is lost.
+  // The second scanner takes the question over four seconds in and hears "no
+  // such code" a second and a half later, after the first scanner has been
+  // sent on. Listing the table before creating the row then takes three
+  // seconds, so when the first scanner's own lookup times out, 8 s in, all
+  // anybody knows is that the code has no row yet.
+  let gets = 0
+  air.respond = (call) => {
+    if (call.table !== CODES || call.method !== 'GET') return null
+    return [{ hang: true }, { latency: 1500 }, { latency: 3000 }][gets++] || null
+  }
+  const began = Date.now()
+  visit(route, 'gala', { ip: ip(1), cf: from('first') })
+  await settle()
+  await advance(3900)
+  visit(route, 'gala', { ip: ip(2), cf: from('second') })
+  await settle()
+  await advance(40000)
+  const calls = air.sent('GET', CODES).map((call) => `${call.at - began}:${call.status}`)
+  assert.deepEqual(calls.slice(0, 3), ['0:cancelled', '4400:200', '5900:200'], 'the first lookup was lost, the second said “no such code”, then the table was listed')
+  assert.equal(air.rowsFor('gala').length, 1, 'one row was made')
+  const cities = air.scansFor('gala').map((row) => row.fields.City).sort()
+  assert.deepEqual(cities, ['first', 'second'], `both scans are counted; noted ${noted(air)}`)
+})
+
+// A never-seen code. N0's lookup hangs. N1 takes the question over at 4 s and
+// is answered `answerAfter` ms later. B has waited since 0.1 s, was sent on
+// (to the home page) at 5.1 s, and asks itself at 8.1 s, when N1's question
+// has been out for 4.1 s. Two other codes were looked up at 8.0 s, so B's
+// call only gets its turn at the gate at 9.0 s; it then hangs for eight
+// seconds. Returns the lookups of the code, and B.
+async function ownCallQueued(t, answerAfter) {
+  const { air, advance, settle } = setup(t)
+  const route = await load(Q)
+  air.addCode('poster', { destination: '#/submit' })
+  air.addCode('other-1')
+  air.addCode('other-2')
+  const began = Date.now()
+  const lookup = lookupOf('poster')
+  let n = 0
+  air.respond = (call) => (!lookup(call) ? null : [{ hang: true }, { latency: answerAfter }, { hang: true }][n++] || null)
+  visit(route, 'poster', { ip: ip(100), cf: from('N0') })
+  await settle()
+  await advance(100)
+  const b = visit(route, 'poster', { ip: ip(1), cf: from('B') })
+  await settle()
+  await advance(3900)
+  visit(route, 'poster', { ip: ip(101), cf: from('N1') })
+  await settle()
+  await advance(4000)
+  visit(route, 'other-1', { ip: ip(4), cf: from('o1') })
+  visit(route, 'other-2', { ip: ip(5), cf: from('o2') })
+  await settle()
+  await advance(60000)
+  visit(route, 'other-1', { ip: ip(6), cf: from('later') }) // somebody comes by and writes what is waiting or owed
+  await advance(40000)
+  const asked = air.calls.filter(lookup).map((call) => `${call.at - began}:${call.status}`)
+  return { air, asked, b }
+}
+
+test('an answer that arrives while a scan’s own lookup waits for its turn at the gate is used when that lookup is lost', async (t) => {
+  // N1 is answered 8.6 s in: after B asked (8.1 s), before B's call left (9.0 s).
+  const { air, asked, b } = await ownCallQueued(t, 4600)
+  assert.deepEqual(asked, ['0:cancelled', '4000:200', '9000:cancelled'], 'B asked at 8.1 s and its call left at 9.0 s')
+  assert.equal(await where(b), 'https://mnparkinsons.org/?src=poster', 'B had been sent on before any answer')
+  const cities = stored(air).map((row) => row.fields.City)
+  assert.ok(cities.includes('B'), `B’s scan is stored: the answer was learned after it asked; stored ${cities}; noted ${noted(air)}`)
+})
+
+test('an answer learned in the very step in which a scan asks is used when that scan’s own lookup is lost', async (t) => {
+  // N1 is answered 8.1 s in, in the step in which B asks.
+  const { air, asked } = await ownCallQueued(t, 4100)
+  assert.deepEqual(asked, ['0:cancelled', '4000:200', '9000:cancelled'], 'B did ask, in the step in which N1 was answered')
+  const cities = stored(air).map((row) => row.fields.City)
+  assert.ok(cities.includes('B'), `B’s scan is stored; stored ${cities}; noted ${noted(air)}`)
+})
+
+test('a request too old to ask keeps waiting on a question that has been out for over five seconds, and gets its answer', async (t) => {
+  const { air, advance, settle } = setup(t)
+  const route = await load(Q)
+  air.addCode('poster', { destination: '#/submit' })
+  const began = Date.now()
+  const lookup = lookupOf('poster')
+  // Newcomers ask every four seconds and are cut off; the one at 20 s is
+  // answered 5.6 s later, as a waking base answers. The old request (began
+  // 1.2 s in, so four seconds left at 24.2 s) may not ask.
+  air.respond = (call) => (!lookup(call) ? null : Date.now() - began < 20000 ? { hang: true, deaf: true } : { latency: 5600 })
+  for (let n = 0; n <= 5; n++) {
+    visit(route, 'poster', { ip: ip(100 + n) })
+    await settle()
+    if (n === 0) {
+      await advance(1200)
+      visit(route, 'poster', { ip: ip(1), cf: from('old') })
+      await settle()
+      await advance(2800)
+    } else if (n < 5) {
+      await advance(4000)
+    }
+  }
+  await advance(20000)
+  visit(route, 'poster', { ip: ip(3), cf: from('later') }) // somebody comes by and writes what is waiting
+  await advance(45000, 250)
+  const asked = air.calls.filter(lookup).map((call) => call.at - began)
+  assert.deepEqual(asked.slice(0, 6), [0, 4000, 8000, 12000, 16000, 20000], 'nobody asked after the newcomers while the old request was alive')
+  const cities = stored(air).map((row) => row.fields.City)
+  assert.ok(cities.includes('old'), `the old scan is stored: the answer came 25.6 s in, 2.6 s before its request ended; stored ${cities}; noted ${noted(air)}`)
 })
 
 // ── QR pictures (review: "picture encodes the request host") ───────────────

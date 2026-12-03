@@ -102,8 +102,8 @@ const LOOKUP_WAIT_MS = 5000
 const AIRTABLE_TIMEOUT_MS = 8000 // hard limit on any single Airtable call
 // Cloudflare gives background work 30 seconds after the response. Every
 // Airtable call a request makes is planned to finish inside this, measured
-// from its start. (A last wait for the edge cache, or the random pause before
-// registering a code, can end a second or two after it; nothing is sent then.)
+// from its start. (A last wait for the edge cache can end up to two seconds
+// after it, and a poll a tenth of a second after it; nothing is sent then.)
 const WINDOW_MS = 27000
 // After a 429 this route makes no Airtable call for 31 to 41 seconds
 // (Airtable's lockout is 30). The spread keeps several server instances that
@@ -116,7 +116,9 @@ const CALM_MS = 120000
 // gate, and turns are at least this far apart. So a server instance can never
 // send more than two calls a second from here, whatever the mix of lookups,
 // new codes and scan writes: two instances busy in the same second still fit
-// inside the base's five, with one left for the rest of the site.
+// inside the base's five, with one left for the rest of the site. (The API
+// log in ../api/_middleware.js writes from the same instances, outside this
+// gate: usually one call every few seconds each, on top of these.)
 const CALL_GAP_MS = 500
 const MAX_QUEUE_MS = 4000 // a call that would wait longer than this for its turn is not made
 const POLL_MS = 100
@@ -184,6 +186,12 @@ const CLAIM_POLL_MS = 500
 // no longer land in the same second, and the later ones usually find the
 // first one's row already there and make none of their own.
 const REGISTER_SPREAD_MS = 2000
+// After that pause, registering takes two Airtable calls, and each needs its
+// turn at the gate. A request with less of its life left than its pause plus
+// those two turns does not start: it could not finish, and every scan of the
+// code that arrived meanwhile would be waiting on it and be given up with it.
+// It leaves the registering to a younger request.
+const REGISTER_CALLS_MS = 1000
 // Scan rows. One network address may add 300 at once and then one every two
 // minutes: roomy enough for a hall of people on one venue Wi-Fi, far too slow
 // for a loop, and not something a change of browser name gets around. An
@@ -649,8 +657,13 @@ function rememberCode(context, code, entry, created = 0) {
 // row has been deleted and what we remember is out of date, so forget it and
 // let the next scan ask again. Once per FRESH_MS at most: if the refusal has
 // some other cause, asking Airtable on every scan would fix nothing.
-async function doubtCode(code) {
+// `refusedId` is the row the refused scan pointed at. If what we remember is
+// already another row, it was learned after that scan was buffered, and the
+// refusal says nothing about it: it is kept.
+async function doubtCode(code, refusedId) {
   const now = Date.now()
+  const known = memo.get(code)
+  if (refusedId && known && known.entry && known.entry.id !== refusedId) return
   const last = forgotten.get(code)
   if (last && now - last < FRESH_MS) return
   forgotten.delete(code)
@@ -739,10 +752,14 @@ async function findOut(context, code, person, deadline) {
 // again, and the rest wait on that one: so a code costs at most one lookup
 // every HANDOVER_MS however long Airtable stays silent, and a base that is
 // slow to wake is asked once, or twice if it takes longer than that. No
-// request asks twice, so a code that nobody new is scanning stops costing
-// lookups. (Several codes scanned all through a long silence can still spend
-// the ration faster than it refills; they then come back one every few
-// seconds once Airtable is well.)
+// request asks twice, and none asks in its last five seconds, so a code stops
+// costing lookups within 22 seconds of its last scan. Until then a silent
+// Airtable costs it one every HANDOVER_MS. (So two or more codes that people
+// keep scanning through a long silence spend the ration faster than it
+// refills, and go on doing so for a while after the last of them. Somebody
+// who then scans another code for the first time, just as Airtable is well
+// again, lands on the home page; the busy codes come back one every few
+// seconds.)
 function askAirtable(context, code, person, deadline) {
   const now = Date.now()
   let flight = lookups.get(code)
@@ -842,6 +859,10 @@ async function createCode(context, code, deadline) {
       doubtNoSuchCode(code)
       return ''
     }
+    // The pause this request would take before registering, drawn first so
+    // that it can tell whether the registering still fits in its life.
+    const pause = Math.floor(Math.random() * REGISTER_SPREAD_MS)
+    if (deadline - now < pause + REGISTER_CALLS_MS) return '' // too late to start: see REGISTER_CALLS_MS
     expire(creating, CREATE_STALE_MS, now)
     creating.set(code, now)
     try {
@@ -849,9 +870,10 @@ async function createCode(context, code, deadline) {
       // code right now (a QR on a slide, a room of phones): use its row.
       const theirs = await awaitClaim(code, deadline)
       if (theirs) return theirs.id
+      // Waiting for that row may have used the time up.
+      if (deadline - Date.now() < pause + REGISTER_CALLS_MS) return ''
       if (Date.now() < backoffUntil || !take(createRation, Date.now())) return ''
       leaveClaim(context, code)
-      const pause = Math.floor(Math.random() * REGISTER_SPREAD_MS)
       if (pause > 0) await sleep(pause)
       return await createRow(context, code, deadline)
     } finally {
@@ -1094,19 +1116,22 @@ function noteDueAt(now) {
 }
 const markerDue = (now) => now >= noteDueAt(now)
 const pendingWork = (now) => buffer.length > 0 || markerDue(now)
+// Rows still in the hands of a write run whose claim has expired: its request
+// was cut off in the middle of the call.
+const orphaned = (now) => inHand > 0 && now - flushBeatAt >= FLUSH_STALE_MS
 
-// Start a flusher if there is work this request could do (rows waiting, or a
-// note that falls due while it is alive) and nobody has done so in the last
-// few seconds. Called on every scan, and by the API middleware on every API
-// request (see the registration below), so rows that one request could not
-// write are picked up by the next visitor's ordinary browsing instead of
-// waiting for another scan.
+// Start a flusher if there is work this request could do (rows waiting, rows
+// a cut-off write run left behind, or a note that falls due while it is
+// alive) and nobody has done so in the last few seconds. Called on every
+// scan, and by the API middleware on every API request (see the registration
+// below), so rows that one request could not write are picked up by the next
+// visitor's ordinary browsing instead of waiting for another scan.
 function kickFlush(context, deadline) {
   try {
     const { env } = context
     if (!env.AIRTABLE_WRITE_PAT || !env.AIRTABLE_BASE_ID) return
     const now = Date.now()
-    const work = buffer.length > 0 || noteDueAt(now) + 20 < lastStart(deadline)
+    const work = buffer.length > 0 || orphaned(now) || noteDueAt(now) + 20 < lastStart(deadline)
     if (!work || now - lastKickAt < KICK_GAP_MS) return
     // A request that cannot outlast the current pause would only use up the
     // kick: leave it for one that can.
@@ -1134,6 +1159,14 @@ async function flushSoon(context, deadline) {
     const now = Date.now()
     // A write is only started if its full time limit still fits.
     if (now >= lastStart(deadline) || budget.writes <= 0) return
+    // Rows a cut-off write run was holding: nobody can know whether Airtable
+    // got them, so they go the way of a timed-out write. Counting them here,
+    // and not only when the next write run starts, means their note does not
+    // have to wait for the next person's scan.
+    if (orphaned(now)) {
+      lose(inHand)
+      inHand = 0
+    }
     // Rows that are out in another request's write still count as work to
     // wait for: if that write fails they come back, and this request (often
     // the one that brought them) may be the only one left with time to retry.
@@ -1294,7 +1327,7 @@ async function runFlush(env, deadline, budget) {
       } else if (rows.length === 1) {
         if (withMarker) noteNotSaved()
         lose(1)
-        await doubtCode(rows[0].code)
+        await doubtCode(rows[0].code, (rows[0].fields[S.code] || [])[0])
       } else {
         // The note alone was refused. It was not saved, so nothing can be
         // repeated; but it stays held, so it is not tried again for ten

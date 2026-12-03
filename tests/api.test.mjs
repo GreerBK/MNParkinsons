@@ -83,6 +83,31 @@ test('every API request ends up as a log row or inside a LOG GAP count, even whe
   assert.equal(rows + inGaps, sent, `${rows} rows and ${inGaps} in gap counts for ${sent} requests`)
 })
 
+test('the log’s clean-up waits out the two-second gap after the write that carries it', async (t) => {
+  // The pinned Math.random makes every successful write also look for old
+  // rows to delete. That list used to go out the moment the write was
+  // answered: two calls from the log inside one second, on top of whatever
+  // the QR route in the same instance was sending.
+  const { air, advance } = setup(t)
+  const middleware = await load('functions/api/_middleware.js')
+  await middleware.onRequest({
+    request: new Request('https://mnparkinsons.org/api/activities', {
+      headers: { 'user-agent': IPHONE, 'CF-Connecting-IP': '203.0.113.9' },
+    }),
+    env: ENV,
+    next: async () => new Response('{}'),
+    waitUntil: () => {},
+  })
+  await advance(12000, 50)
+  assert.deepEqual(
+    air.calls.map((call) => call.method),
+    ['POST', 'GET'],
+    'one write of the log row, then one list of the rows old enough to delete'
+  )
+  const gap = air.calls[1].at - air.calls[0].at
+  assert.ok(gap >= 2000, `the list waits two seconds after the write; it left ${gap} ms after`)
+})
+
 test('the Submit form lets a room on one Wi-Fi address through, and typos do not use up the allowance', async (t) => {
   const { air, advance } = setup(t)
   const submit = await load('functions/api/submit.js')

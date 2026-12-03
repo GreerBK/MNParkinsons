@@ -293,9 +293,9 @@ export async function visitorHash(env, request) {
 
 // Wait for the burst to pool, then flush whenever the pacing rules allow.
 // Bounded so the whole run stays inside waitUntil's 30-second grace: no
-// flush starts after FLUSH_RUN_BUDGET_MS, and the purge (up to ~7 s of paced
-// deletes) may only ride on an early flush. Rows we give up on are picked
-// up by the next request's flusher.
+// flush starts after FLUSH_RUN_BUDGET_MS, and the purge (up to ~9 s: a gap,
+// the list, then paced deletes) may only ride on an early flush. Rows we give
+// up on are picked up by the next request's flusher.
 const FLUSH_RUN_BUDGET_MS = 20000
 const PURGE_ALLOWED_UNTIL_MS = 12000
 async function flushSoon(env) {
@@ -385,6 +385,12 @@ async function purgeOldRows(env) {
   lastPurgeAt = Date.now()
   try {
     const tableUrl = `https://api.airtable.com/v0/${env.AIRTABLE_BASE_ID}/${LOG_TABLE_ID}`
+
+    // The flush that carries this purge has only just made its own call.
+    // Wait out the gap before listing, like every delete below: two calls
+    // from the log inside one second, on top of whatever else this instance
+    // is sending, is how several busy instances tripped the base's limit.
+    await sleep(FLUSH_MIN_GAP_MS)
 
     // List with the read token — it's the one guaranteed to have read scope.
     const listUrl = new URL(tableUrl)
