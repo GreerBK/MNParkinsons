@@ -2214,7 +2214,7 @@ test('a request that runs out of time before it can ask for the new row stands d
   const { air, advance, lookup, registering } = await takenOverWithTwoSeconds(t)
   const answer = air.respond
   air.respond = (call) => (call.table === CODES && !lookup(call) ? { latency: 600 } : answer(call))
-  await advance(33000, 50) // a minute in
+  await advance(33000, 50) // 60.05 s in
   assert.deepEqual(registering(), ['GET@29250', 'GET@30900', 'POST@31500'], 'the old request listed the table; a young scan listed it again and made the row')
   assert.equal(air.rowsFor('gala').length, 1, 'one row was made')
   const cities = stored(air).map((row) => row.fields.City).sort()
@@ -2225,26 +2225,27 @@ test('a request that runs out of time before it can ask for the new row stands d
 test('a request that stands down because its time ran out under the registering has spent the one registration it started, and no more', async (t) => {
   // The same. The old request took one of the five registrations when it
   // started, 28.25 s in, and the young scan that took over took another. The
-  // stand-down itself takes none: three more new codes, scanned from 33 s to
-  // 37 s in, are all registered. (The ration gets its first one back twelve
-  // seconds after it was first used: 40.25 s in.)
+  // stand-down itself takes none and gives none back: three more new codes,
+  // scanned from 33 s to 37 s in, are all registered, and a fourth, scanned
+  // 39 s in, is not. (The ration gets its first one back twelve seconds
+  // after it was first used: 40.25 s in.)
   const { air, advance, settle, route, lookup, registering } = await takenOverWithTwoSeconds(t)
   const answer = air.respond
   air.respond = (call) => (call.table === CODES && !lookup(call) ? { latency: 600 } : answer(call))
   await advance(5950) // 33 s in
   assert.deepEqual(registering(), ['GET@29250', 'GET@30900', 'POST@31500'], 'the old request stood down, and a young scan registered the code')
   air.respond = answer
-  for (let n = 1; n <= 3; n++) {
+  for (let n = 1; n <= 4; n++) {
     visit(route, `tent-${n}`, { ip: ip(10 + n) })
     await settle()
     await advance(2000)
   }
   await advance(30000)
-  const rows = [1, 2, 3].map((n) => air.rowsFor(`tent-${n}`).length)
-  assert.deepEqual(rows, [1, 1, 1], 'all three new codes were registered')
+  const rows = [1, 2, 3, 4].map((n) => air.rowsFor(`tent-${n}`).length)
+  assert.deepEqual(rows, [1, 1, 1, 0], 'three more new codes were registered, and the five were spent by then')
 })
 
-test('a scan with exactly a second left when the registration it was waiting on stands down takes the code over, and registers it', async (t) => {
+test('a scan with exactly a second left when it sees that the registration it was waiting on has stood down takes the code over, and registers it', async (t) => {
   // The old request hears 26.2 s in that the code is new, lists the table at
   // once and asks for the row 26.7 s in. No answer comes, the call ends with
   // the request 29.2 s in, and the request stands down. The second old
@@ -2309,7 +2310,7 @@ for (const [fails, method, failing, sent] of [
     const { air, advance, route, lookup, registering } = await takenOverWithTwoSeconds(t)
     const answer = air.respond
     air.respond = (call) => (call.table === CODES && !lookup(call) && call.method === method ? failing : answer(call))
-    await advance(33000, 50) // a minute in
+    await advance(33000, 50) // 60.05 s in
     assert.deepEqual(registering(), sent, 'the old request tried, and nobody after it')
     air.respond = null // Airtable is well again
     visit(route, 'gala', { ip: ip(5), cf: from('later') }) // this scan registers the code and writes the note
@@ -3538,8 +3539,8 @@ test('a request that loses its turn at the gate to another new code’s calls st
   // the old request draws is one second: alone, it registers the code just
   // in time (the table listed 28.2 s in, the row asked for 28.7 s in). A scan
   // that comes 27.25 s in waits on it. Here somebody scans another new code
-  // on the same instance 28 s in, and Airtable answers every call in a tenth
-  // of a second. (Only the old request's pause is drawn long.)
+  // on the same instance 28 s in, and from then on Airtable answers every
+  // call in a tenth of a second. (Only the old request's pause is drawn long.)
   let draws = 0
   const { air, advance, settle, route, began } = await newCodeLearnedLate(t, { answerAfter: 3000, random: () => (draws++ === 0 ? 0.5 : 0) })
   await advance(7250) // 27.25 s in
@@ -3602,7 +3603,10 @@ test('a refused scan of a replaced row does not bring forward the question about
   // it will be asked about again within seconds as it is, so the refusal
   // does not send it back to be asked about now. The person who scans 5.2 s
   // in is sent on without a question. (Had there been one, its answer would
-  // have stood for five minutes once the row was five seconds old.)
+  // have been believed until the row was five seconds old, 7 s in. The
+  // question after that, from the person who scans 8 s in, would have got an
+  // answer that stands for five minutes, and the person who scans 10.8 s in
+  // would have been sent where the row deleted 10 s in led.)
   await advance(2000) // 5.2 s in
   const refused = air.sent('POST', SCANS).filter((call) => call.status === 422).map((call) => call.at - began)
   assert.deepEqual(refused, [1500, 2500, 3500], 'refused: both together, then each alone')
@@ -3648,12 +3652,14 @@ test('refusals that come while the new row is seconds old do not use up the one 
   visit(route, 'poster', { ip: ip(0) })
   await advance(60000, 1000) // remembered, and still fresh
   // As in the last test, but eight people scan after the row is deleted.
-  // Their rows are refused together 1.5 s in and then one by one, a second
-  // apart, from 2.5 s to 9.5 s in. The first of those makes the route forget
-  // the row. The second row is learned 3.1 s in, a second old by Airtable's
-  // clock, and is believed until it is five seconds old, 7 s in. The refusals
-  // from 3.5 to 6.5 s in come while it is that young, and the one 7.5 s in
-  // when it is not believed at all any more: they change nothing.
+  // Their rows are refused together 1.5 s in and then one by one: a second
+  // apart from 2.5 s to 8.5 s in, and the last 9.55 s in (it waits for its
+  // turn behind the question of the person who scans 9 s in). The first of
+  // those makes the route forget the row. The second row is learned 3.1 s
+  // in, a second old by Airtable's clock, and is believed until it is five
+  // seconds old, 7 s in. The refusals from 3.5 to 6.5 s in come while it is
+  // that young, and the one 7.5 s in when it is not believed at all any
+  // more: they change nothing.
   air.codes = air.codes.filter((row) => row !== first)
   const began = Date.now()
   for (let n = 1; n <= 8; n++) visit(route, 'poster', { ip: ip(n) })
@@ -3709,6 +3715,7 @@ for (const [left, asks] of [
     const first = air.addCode('poster', { destination: '#/first' })
     const began = Date.now()
     visit(one, 'poster', { ip: ip(0) }) // answered 0.1 s in: the first instance believes this row until 300.1 s in
+    await settle()
     await advance(5000)
     // The owner replaces the row, and the edge cache loses its copy (it may be
     // cleared at any time). A person served by the second instance scans: that
@@ -3718,10 +3725,11 @@ for (const [left, asks] of [
     air.addCode('poster', { destination: '#/second' })
     await cache.delete('https://qr-lookup.invalid/v2/poster')
     await advance(left - 3500)
-    const learned = Date.now() - began + 100
     const elsewhere = visit(two, 'poster', { ip: ip(1) })
+    await settle()
     await advance(1000)
     assert.equal(await where(elsewhere), 'https://mnparkinsons.org/?src=poster#/second')
+    const learned = JSON.parse(Buffer.from(cache.stored.get('https://qr-lookup.invalid/v2/poster').body).toString()).at - began
     // Nobody scans at the first instance until 299 s in. That person is sent
     // where the row it remembers leads, and counted against it. 300.1 s in
     // its five minutes are over; the person who scans 300.2 s in gets the new
