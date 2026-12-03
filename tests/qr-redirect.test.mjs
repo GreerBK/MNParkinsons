@@ -1627,9 +1627,9 @@ async function newCodeInASilence(t, { random, count, slowCacheFrom = -1 }) {
 // than the second that scan has left. If it starts anyway, everybody who
 // scanned in the meantime waits on it and is given up with it, most of their
 // own time unused. It must leave the registering to a younger scan. And it
-// must do so before it asks the edge cache whether another instance is at
-// work on the code: on a day when the cache is slow to answer, everybody who
-// came to register the code during that question would already be waiting on
+// must do so before it stands as the one registering the code: on a day when
+// the edge cache is slow to answer, everybody who came to register the code
+// while it asked the cache about other instances would already be waiting on
 // the request that is about to give up.
 for (const [when, slowCacheFrom] of [
   ['', -1],
@@ -1760,6 +1760,72 @@ test('a request whose time ran out while it waited for another instance’s row 
   assert.deepEqual(air.calls.filter(lookup).map((call) => call.at - began), [0, 4000, 8000, 12000, 16000, 20000, 24200], 'the old request asked at 24.2 s')
   assert.equal(JSON.parse(Buffer.from(cache.stored.get(REGISTERING).body).toString()).at, theirs, 'the mark is still the other instance’s')
   assert.deepEqual(registering(), [], 'and nothing was sent to register the code')
+  let over = false
+  Promise.all(old.background).then(() => (over = true))
+  await settle()
+  assert.ok(over, 'the old request is over')
+})
+
+// What the edge cache holds for a code: the row a lookup found.
+const REMEMBERED = 'https://qr-lookup.invalid/v2/gala'
+const theirMark = () => Response.json({ at: Date.now() }, { headers: { 'Cache-Control': 'public, max-age=10' } })
+
+test('a request too late to register a new code still takes the row another instance is making', async (t) => {
+  // "No such code" is heard 27.7 s in, with a second and a half left: too
+  // little for the pause (1.8 s here) and the two calls, and the least there
+  // is any waiting with. But another instance left its "registering" mark a
+  // moment ago, and its row reaches the edge cache 28 s in. The old request
+  // looks again half a second after it heard, finds the row, and its scan is
+  // counted against it.
+  const { air, cache, advance, route, registering } = await newCodeLearnedLate(t, { answerAfter: 3500, random: 0.9 })
+  await advance(7000) // 27 s in
+  await cache.put(REGISTERING, theirMark())
+  await advance(1000) // 28 s in
+  const theirs = air.addCode('gala')
+  await cache.put(
+    REMEMBERED,
+    Response.json({ entry: { id: theirs.id, destination: '' }, at: Date.now(), life: 0 }, { headers: { 'Cache-Control': 'public, max-age=2592000' } })
+  )
+  await advance(1300) // 29.3 s in: the old request's time was up at 29.2 s
+  assert.deepEqual(registering(), [], 'nothing was sent from here to register the code')
+  visit(route, 'gala', { ip: ip(3), cf: from('later') }) // somebody comes by and writes what is waiting
+  await advance(30000, 50)
+  const cities = stored(air).map((row) => row.fields.City).sort()
+  assert.deepEqual(cities, ['later', 'old'], `the old scan is counted against the other instance’s row; noted ${noted(air)}`)
+  assert.equal(air.rowsFor('gala').length, 1, 'and no second row was made')
+})
+
+test('nobody waits on a request that is too late to register a code and is looking out for another instance’s row', async (t) => {
+  // The same, but the other instance's row never comes. Somebody else scans
+  // the code 27 s in, while the old request is still looking out for it. That
+  // scan must not wait on the old request and be given up with it. It waits
+  // out the other instance's mark, as any scan would, and then registers the
+  // code itself.
+  const { air, cache, advance, settle, route, registering } = await newCodeLearnedLate(t, { answerAfter: 2500, random: 0.9 })
+  await advance(6000) // 26 s in
+  await cache.put(REGISTERING, theirMark())
+  await advance(1000) // 27 s in
+  visit(route, 'gala', { ip: ip(3), cf: from('younger') })
+  await settle()
+  await advance(2300) // 29.3 s in: the old request's time was up at 29.2 s
+  assert.deepEqual(registering(), [], 'the old request sent nothing to register the code')
+  await advance(30000, 50)
+  assert.equal(air.rowsFor('gala').length, 1, 'the younger scan registered the code')
+  visit(route, 'gala', { ip: ip(4), cf: from('later') }) // somebody comes by and writes what is owed
+  await advance(30000, 50)
+  const cities = stored(air).map((row) => row.fields.City).sort()
+  assert.deepEqual(cities, ['later', 'younger'], 'the younger scan is counted')
+  assert.equal(noted(air), 1, 'and the old one is owned up to')
+})
+
+test('a request with no time left to wait for another instance’s row does not look for one', async (t) => {
+  // Heard 29.1 s in, a tenth of a second before the request's time is up, on
+  // a day when the edge cache has stopped answering. Asking it about another
+  // instance's row would keep the request waiting past its end.
+  const { cache, advance, settle, old } = await newCodeLearnedLate(t, { answerAfter: 4900 })
+  await advance(9000) // 29 s in
+  cache.stall = true
+  await advance(300) // 29.3 s in: the old request's time was up at 29.2 s
   let over = false
   Promise.all(old.background).then(() => (over = true))
   await settle()

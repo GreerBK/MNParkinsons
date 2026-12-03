@@ -190,7 +190,8 @@ const REGISTER_SPREAD_MS = 2000
 // turn at the gate. A request with less of its life left than its pause plus
 // those two turns does not start: it could not finish, and every scan of the
 // code that arrived meanwhile would be waiting on it and be given up with it.
-// It leaves the registering to a younger request.
+// It leaves the registering to a younger request, and only waits (while it
+// has the time) for the row of another instance that is already at it.
 const REGISTER_CALLS_MS = 1000
 // Scan rows. One network address may add 300 at once and then one every two
 // minutes: roomy enough for a hall of people on one venue Wi-Fi, far too slow
@@ -862,7 +863,15 @@ async function createCode(context, code, deadline) {
     // The pause this request would take before registering, drawn first so
     // that it can tell whether the registering still fits in its life.
     const pause = Math.floor(Math.random() * REGISTER_SPREAD_MS)
-    if (deadline - now < pause + REGISTER_CALLS_MS) return '' // too late to start: see REGISTER_CALLS_MS
+    if (deadline - now < pause + REGISTER_CALLS_MS) {
+      // Too late to start (see REGISTER_CALLS_MS). Another instance may be
+      // registering the code at this very moment, though, and its row will
+      // do: with time to wait for it, wait. Not under a `creating` record:
+      // nobody on this instance is to wait on a request that is leaving.
+      if (deadline - now < CLAIM_POLL_MS + 1000) return '' // the least awaitClaim waits with
+      const theirs = await awaitClaim(code, deadline)
+      return theirs ? theirs.id : ''
+    }
     expire(creating, CREATE_STALE_MS, now)
     creating.set(code, now)
     try {
