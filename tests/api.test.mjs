@@ -104,8 +104,113 @@ test('the log’s clean-up waits out the two-second gap after the write that car
     ['POST', 'GET'],
     'one write of the log row, then one list of the rows old enough to delete'
   )
-  const gap = air.calls[1].at - air.calls[0].at
-  assert.ok(gap >= 2000, `the list waits two seconds after the write; it left ${gap} ms after`)
+  // Counted from the write's answer (the pretend Airtable takes a tenth of a
+  // second over it), which is when the clean-up starts to wait.
+  const gap = air.calls[1].at - air.calls[0].at - air.latency
+  assert.ok(gap >= 2000, `the list waits two seconds after the write is answered; it left ${gap} ms after`)
+})
+
+// One API request, as the middleware sees it. Resolves once its row is in the
+// log's buffer.
+const LOG = 'tblwtk9Q0bfg8uAYG'
+async function apiRequest(middleware, settle, n = 0) {
+  await middleware.onRequest({
+    request: new Request(`https://mnparkinsons.org/api/activities?n=${n}`, {
+      headers: { 'user-agent': IPHONE, 'CF-Connecting-IP': `203.0.113.${(n % 200) + 1}` },
+    }),
+    env: ENV,
+    next: async () => new Response('{}'),
+    waitUntil: () => {},
+  })
+  await settle()
+}
+const sentAt = (air, began) => air.calls.map((call) => `${call.method}@${call.at - began}`)
+
+test('the log’s clean-up does not list old rows when a rate limit was met while it waited', async (t) => {
+  // The first write (4 s in) carries a clean-up, which waits two seconds
+  // before it lists. Meanwhile the log's next write, 6 s in, is answered 429:
+  // the base is rate limited and the log goes silent for a minute. The list
+  // used to go out a moment later all the same, into the lockout.
+  const { air, advance, settle } = setup(t)
+  const middleware = await load('functions/api/_middleware.js')
+  let writes = 0
+  air.respond = (call) => (call.method === 'POST' && writes++ === 1 ? { status: 429, latency: 10 } : null)
+  const began = Date.now()
+  await apiRequest(middleware, settle, 1)
+  await advance(2000)
+  await apiRequest(middleware, settle, 2) // its flusher is the one that writes 6 s in
+  await advance(2500)
+  await apiRequest(middleware, settle, 3) // and this is the row it writes
+  await advance(25500, 50) // half a minute in
+  assert.deepEqual(sentAt(air, began), ['POST@4000', 'POST@6000'], 'two writes, the second answered 429, and no list')
+})
+
+test('the log’s clean-up stops deleting when a rate limit is met between two of its calls', async (t) => {
+  // As above, but the rate limit is met after the list has been made, while
+  // the clean-up waits its two seconds before deleting what the list found.
+  const { air, advance, settle } = setup(t)
+  const middleware = await load('functions/api/_middleware.js')
+  let writes = 0
+  air.respond = (call) => (call.method === 'POST' && writes++ === 1 ? { status: 429 } : null)
+  // The pretend Airtable has no API Log rows to list: answer the list here,
+  // with three rows old enough to delete.
+  const pretend = globalThis.fetch
+  globalThis.fetch = (input, init = {}) => {
+    if ((init.method || 'GET').toUpperCase() !== 'GET') return pretend(input, init)
+    air.calls.push({ at: Date.now(), method: 'GET', table: LOG, url: new URL(String(input)), body: null, status: 200 })
+    return Promise.resolve(Response.json({ records: [{ id: 'recOLD1' }, { id: 'recOLD2' }, { id: 'recOLD3' }] }))
+  }
+  const began = Date.now()
+  await apiRequest(middleware, settle, 1)
+  await advance(3000)
+  await apiRequest(middleware, settle, 2) // its flusher is the one that writes 7 s in
+  await advance(2000)
+  await apiRequest(middleware, settle, 3) // and this is the row it writes
+  await advance(25000, 50) // half a minute in
+  assert.deepEqual(
+    sentAt(air, began),
+    ['POST@4000', 'GET@6100', 'POST@7000'],
+    'the list was made 6.1 s in, the next write was answered 429 7.1 s in, and nothing was deleted 8.1 s in'
+  )
+})
+
+test('a write that starts ten seconds into its run carries no clean-up', async (t) => {
+  // The clean-up waits two seconds before it lists, so it takes two seconds
+  // longer than it used to. To end no later, it rides only on a write that
+  // starts in the run's first ten seconds (it used to be twelve). Here the
+  // run's first write takes two seconds and fails, so its second starts
+  // exactly 10 s in. (21 requests at once: the two writes that fail, 4 s and
+  // 8 s in, take nineteen rows between them, and the third takes the rest.)
+  const { air, advance, settle } = setup(t)
+  const middleware = await load('functions/api/_middleware.js')
+  let writes = 0
+  air.respond = (call) => {
+    if (call.method !== 'POST' || writes >= 2) return null
+    return writes++ === 0 ? { status: 500, latency: 2000 } : { status: 500 }
+  }
+  const began = Date.now()
+  for (let n = 0; n < 21; n++) await apiRequest(middleware, settle, n)
+  await advance(30000, 50)
+  assert.deepEqual(sentAt(air, began), ['POST@4000', 'POST@8000', 'POST@10000'], 'three writes, and no list of old rows after the third')
+  const gaps = air.other.filter((row) => row.fields.Method === 'GAP')
+  const inGaps = gaps.reduce((sum, row) => sum + Number(/about (\d+) request/.exec(row.fields.Request)[1]), 0)
+  assert.equal(air.other.length - gaps.length + inGaps, 21, 'every request is a log row or in the LOG GAP count')
+})
+
+test('a write that starts eight seconds into its run still carries the clean-up', async (t) => {
+  // The other side of the ten seconds: the second write of a burst is the
+  // one that normally lands there. Eleven requests at once. The first write,
+  // 4 s in, takes ten rows and (on this draw) carries no clean-up. The second,
+  // 8 s in, takes the last row and does: its list of old rows leaves two
+  // seconds after that write is answered.
+  const { air, advance, settle } = setup(t)
+  let draws = 0
+  Math.random.mock.mockImplementation(() => (draws++ === 0 ? 0.9 : 0))
+  const middleware = await load('functions/api/_middleware.js')
+  const began = Date.now()
+  for (let n = 0; n < 11; n++) await apiRequest(middleware, settle, n)
+  await advance(30000, 50)
+  assert.deepEqual(sentAt(air, began), ['POST@4000', 'POST@8000', 'GET@10100'], 'two writes, and the list of old rows after the second')
 })
 
 test('the Submit form lets a room on one Wi-Fi address through, and typos do not use up the allowance', async (t) => {

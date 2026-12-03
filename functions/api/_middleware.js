@@ -294,10 +294,12 @@ export async function visitorHash(env, request) {
 // Wait for the burst to pool, then flush whenever the pacing rules allow.
 // Bounded so the whole run stays inside waitUntil's 30-second grace: no
 // flush starts after FLUSH_RUN_BUDGET_MS, and the purge (up to ~9 s: a gap,
-// the list, then paced deletes) may only ride on an early flush. Rows we give
-// up on are picked up by the next request's flusher.
+// the list, then paced deletes) may only ride on an early flush: one that
+// starts in the run's first ten seconds, so that the purge's own two-second
+// gap before its list does not make the run end any later than it used to.
+// Rows we give up on are picked up by the next request's flusher.
 const FLUSH_RUN_BUDGET_MS = 20000
-const PURGE_ALLOWED_UNTIL_MS = 12000
+const PURGE_ALLOWED_UNTIL_MS = 10000
 async function flushSoon(env) {
   const started = Date.now()
   for (let i = 0; i < 4; i++) {
@@ -387,10 +389,15 @@ async function purgeOldRows(env) {
     const tableUrl = `https://api.airtable.com/v0/${env.AIRTABLE_BASE_ID}/${LOG_TABLE_ID}`
 
     // The flush that carries this purge has only just made its own call.
-    // Wait out the gap before listing, like every delete below: two calls
-    // from the log inside one second, on top of whatever else this instance
-    // is sending, is how several busy instances tripped the base's limit.
+    // Wait out the gap before listing, like every delete below, so that the
+    // list does not leave in the same second as that write: the pair, on top
+    // of whatever else the instances are sending, tripped the base's limit.
+    // (This keeps the purge clear of the write that carried it and no more.
+    // On an instance with steady API traffic another flusher's write can
+    // still leave beside the list or a delete: two log calls in a second.)
     await sleep(FLUSH_MIN_GAP_MS)
+    // A rate-limit silence may have opened meanwhile: the purge yields too.
+    if (Date.now() < backoffUntil) return
 
     // List with the read token — it's the one guaranteed to have read scope.
     const listUrl = new URL(tableUrl)
@@ -421,6 +428,7 @@ async function purgeOldRows(env) {
 
     for (let i = 0; i < ids.length; i += 10) {
       await sleep(FLUSH_MIN_GAP_MS) // pace deletes like everything else
+      if (Date.now() < backoffUntil) return // the next pass will catch up
       const deleteUrl = new URL(tableUrl)
       for (const id of ids.slice(i, i + 10)) deleteUrl.searchParams.append('records[]', id)
       const del = await fetch(deleteUrl, {
