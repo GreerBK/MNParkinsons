@@ -150,11 +150,7 @@ async function fetchActivities(filters = {}) {
     return a
   })
 
-  const zipRaw = filters.zip ? String(filters.zip).trim() : ''
-  const zipValid = /^\d{5}$/.test(zipRaw)
-  let center = filters.coords || null
-  if (!center && zipValid) center = await getZipCoords(zipRaw)
-
+  const center = filters.coords
   if (center) {
     activities = activities
       .map(a => ({
@@ -257,6 +253,13 @@ function normalizeZip(zip) {
   return /^\d{5}$/.test(s) ? s : ''
 }
 
+function parseCoordinates(lat, lng) {
+  if (lat == null || lng == null || !String(lat).trim() || !String(lng).trim()) return null
+  const latitude = Number(lat)
+  const longitude = Number(lng)
+  return Math.abs(latitude) <= 90 && Math.abs(longitude) <= 180 ? [latitude, longitude] : null
+}
+
 // One geocode call: user's zip → lat/lng. Uses local lookup table first, then
 // external APIs as fallback for zips not in the table.
 const zipCoordsCache = {}
@@ -277,8 +280,8 @@ async function getZipCoords(zip) {
     if (res.ok) {
       const data = await res.json()
       const place = data.places?.[0]
-      if (place) {
-        const coords = [parseFloat(place.latitude), parseFloat(place.longitude)]
+      const coords = parseCoordinates(place?.latitude, place?.longitude)
+      if (coords) {
         zipCoordsCache[z] = coords
         return coords
       }
@@ -293,8 +296,8 @@ async function getZipCoords(zip) {
       )
       if (res.ok) {
         const data = await res.json()
-        if (data?.[0]) {
-          const coords = [parseFloat(data[0].lat), parseFloat(data[0].lon)]
+        const coords = parseCoordinates(data?.[0]?.lat, data?.[0]?.lon)
+        if (coords) {
           zipCoordsCache[z] = coords
           return coords
         }
@@ -1051,16 +1054,19 @@ function Home() {
           <div className="home-hero-copy">
             <h1 id="home-title">Find your <em>community</em> in Minnesota.</h1>
             <p>Discover activities, support groups, and local connections for people with Parkinson's and their caregivers across the state.</p>
-            <button
-              type="button"
-              className="home-category-jump"
-              onClick={() => {
-                document.getElementById('home-categories-title')?.focus({ preventScroll: true })
-                document.getElementById('home-categories')?.scrollIntoView({ behavior: prefersReducedMotion ? 'auto' : 'smooth', block: 'start' })
-              }}
-            >
-              <span>Explore activity types</span><Icon.forward />
-            </button>
+            <div className="home-hero-links">
+              <a href="#/search" className="home-browse-all"><span>Browse all activities</span><Icon.forward /></a>
+              <button
+                type="button"
+                className="home-category-jump"
+                onClick={() => {
+                  document.getElementById('home-categories-title')?.focus({ preventScroll: true })
+                  document.getElementById('home-categories')?.scrollIntoView({ behavior: prefersReducedMotion ? 'auto' : 'smooth', block: 'start' })
+                }}
+              >
+                <span>Explore activity types</span><Icon.forward />
+              </button>
+            </div>
           </div>
 
           <div className="home-finder-card">
@@ -1097,7 +1103,6 @@ function Home() {
               <Icon.location /> {locLoading ? 'Finding your location…' : 'Use my location'}
             </button>
             {locError && <p id="home-loc-error" className="home-search-error" role="alert">{locError}</p>}
-            <a href="#/search" className="home-browse-all"><span>Browse all activities</span><Icon.forward /></a>
           </div>
         </div>
       </section>
@@ -1157,6 +1162,31 @@ const DISTANCE_MIN = 5
 const DISTANCE_MAX = 100
 const DISTANCE_DEFAULT = 50
 const DISTANCE_QUICK = [5, 10, 25, 50, 100] // quick-select buttons
+
+class SearchLocationError extends Error {}
+
+async function resolveSearchLocation(params) {
+  const zip = params.get('zip')?.trim()
+  const hasCoordinates = params.has('lat') || params.has('lng')
+  let coords = parseCoordinates(params.get('lat'), params.get('lng'))
+  let label = 'near you'
+
+  if (!coords && zip) {
+    if (!normalizeZip(zip)) throw new SearchLocationError('Enter a five-digit ZIP code to search nearby.')
+    coords = await getZipCoords(zip)
+    if (!coords) throw new SearchLocationError(`We couldn't locate ZIP code ${zip}.`)
+    label = `near ${zip}`
+  }
+  if (!coords) {
+    if (hasCoordinates) throw new SearchLocationError("We couldn't use the location in this link.")
+    return null
+  }
+
+  const requestedDistance = Number(params.get('distance'))
+  const distance = requestedDistance >= DISTANCE_MIN && requestedDistance <= DISTANCE_MAX
+    ? requestedDistance : DISTANCE_DEFAULT
+  return { coords, distance, summary: `${label} within ${distance} mi` }
+}
 
 function paramToArray(val) {
   if (!val || typeof val !== 'string') return []
@@ -1224,7 +1254,7 @@ function toggleMulti(arr, item) {
 }
 
 /** Checkbox filter group; shows `initialVisible` options then "View more" for the rest (selected values outside the first chunk stay visible). */
-function FilterGroupMulti({ title, options, value, onChange, initialVisible = 6 }) {
+function FilterGroupMulti({ title, options, value, onChange, initialVisible = 6, compact = false }) {
   const [expanded, setExpanded] = useState(false)
 
   const displayedOptions = useMemo(() => {
@@ -1242,7 +1272,7 @@ function FilterGroupMulti({ title, options, value, onChange, initialVisible = 6 
   }, [options, displayedOptions, expanded])
 
   return (
-    <fieldset className="filter-group">
+    <fieldset className={compact ? 'filter-group filter-group-compact' : 'filter-group'}>
       <legend className="filter-title">{title}</legend>
       {displayedOptions.map(opt => (
         <label key={opt} className="filter-option">
@@ -1276,8 +1306,9 @@ function FilterGroupMulti({ title, options, value, onChange, initialVisible = 6 
   )
 }
 
-function SearchResults({ params }) {
+function SearchResults({ params, returnSelection }) {
   const [activities, setActivities] = useState([])
+  const [locationSummary, setLocationSummary] = useState('')
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(null)
   const [filterOptions, setFilterOptions] = useState(EMPTY_FILTER_OPTIONS)
@@ -1288,6 +1319,8 @@ function SearchResults({ params }) {
   const desktopZipRef = useRef(null)
   const mobileZipRef = useRef(null)
   const locationRequestPendingRef = useRef(false)
+  const resultsHeadingRef = useRef(null)
+  const pendingReturn = useRef(returnSelection)
   const [zipError, setZipError] = useState(false)
 
   // filter state (multi-select as arrays)
@@ -1321,30 +1354,23 @@ function SearchResults({ params }) {
       const costParam = params.get('cost')
       const formatParam = params.get('format')
       const daysParam = params.get('days')
-      const zipParam = normalizeZip(params.get('zip')) || undefined
-      const latP = params.get('lat')
-      const lngP = params.get('lng')
-      const coordsFromUrl = (latP != null && lngP != null) ? (() => {
-        const a = parseFloat(latP)
-        const b = parseFloat(lngP)
-        return (!isNaN(a) && !isNaN(b)) ? [a, b] : null
-      })() : null
-      const coords = coordsFromUrl
-      const hasLocation = zipParam || coords
+      const location = await resolveSearchLocation(params)
       const data = await fetchActivities({
         q: params.get('q') || undefined,
-        zip: zipParam,
-        coords: coords || undefined,
+        coords: location?.coords,
         type: typeParam ? withoutHidden(paramToArray(typeParam), HIDDEN_ACTIVITY_TYPES) : undefined,
         intensity: intensityParam ? withoutHidden(paramToArray(intensityParam), HIDDEN_INTENSITIES) : undefined,
         cost: costParam ? paramToArray(costParam) : undefined,
         format: formatParam ? paramToArray(formatParam) : undefined,
         daysOfWeek: daysParam ? paramToArray(daysParam) : undefined,
-        maxDistance: params.get('distance') ? Number(params.get('distance')) : (hasLocation ? DISTANCE_DEFAULT : undefined),
+        maxDistance: location?.distance,
       })
-      if (requestId === latestLoadRef.current) setActivities(data)
+      if (requestId === latestLoadRef.current) {
+        setActivities(data)
+        setLocationSummary(location?.summary || '')
+      }
     } catch(e) {
-      if (requestId === latestLoadRef.current) setError(e.message)
+      if (requestId === latestLoadRef.current) setError(e)
     } finally {
       if (requestId === latestLoadRef.current) setLoading(false)
     }
@@ -1354,6 +1380,23 @@ function SearchResults({ params }) {
     load()
     return () => { latestLoadRef.current++ }
   }, [load])
+
+  useEffect(() => {
+    const selection = pendingReturn.current
+    if (loading || !selection) return
+    pendingReturn.current = null
+    // Do not interrupt someone who started using the finder while results loaded.
+    if (document.activeElement !== document.getElementById('main-content')) return
+    const link = document.getElementById(`finder-result-${selection.id}`)
+    if (!link) {
+      focusResultsHeading()
+      return
+    }
+    link.focus({ preventScroll: true })
+    const navBottom = document.querySelector('.site-nav')?.getBoundingClientRect().bottom || 0
+    const top = Math.max(navBottom + 8, Math.min(selection.top, window.innerHeight - link.offsetHeight - 8))
+    window.scrollBy({ top: link.getBoundingClientRect().top - top, behavior: 'instant' })
+  }, [loading])
 
   // Full catalog (ignores URL filters) so filter checklists always list every activity type / option,
   // not only values present in the current filtered result set.
@@ -1430,6 +1473,11 @@ function SearchResults({ params }) {
     setShowFilters(false)
   }
 
+  function focusResultsHeading() {
+    resultsHeadingRef.current?.focus({ preventScroll: true })
+    resultsHeadingRef.current?.scrollIntoView({ block: 'start', behavior: 'instant' })
+  }
+
   const cancelFilters = () => {
     locationRequestPendingRef.current = false
     setZip((params.get('zip') || '').trim())
@@ -1450,6 +1498,22 @@ function SearchResults({ params }) {
   const openFilters = () => {
     if (!filterDialogRef.current?.open) filterDialogRef.current?.showModal()
     setShowFilters(true)
+  }
+
+  const changeSearchZip = () => {
+    const mobile = window.matchMedia('(max-width: 700px)').matches
+    if (mobile) openFilters()
+    const input = mobile ? mobileZipRef.current : desktopZipRef.current
+    input?.focus()
+    input?.select()
+  }
+
+  const searchStatewide = () => {
+    const next = new URLSearchParams(params)
+    for (const key of ['zip', 'lat', 'lng', 'distance']) next.delete(key)
+    const query = next.toString()
+    resultsHeadingRef.current?.focus({ preventScroll: true })
+    navigate(`#/search${query ? `?${query}` : ''}`)
   }
 
   const handleZipChange = event => {
@@ -1498,6 +1562,7 @@ function SearchResults({ params }) {
 
     const query = next.toString()
     if (query !== params.toString()) navigate(`#/search${query ? `?${query}` : ''}`)
+    else if (error instanceof SearchLocationError) load()
     closeFilters()
   }
 
@@ -1522,6 +1587,9 @@ function SearchResults({ params }) {
     .reduce((count, key) => count + paramToArray(params.get(key)).length, 0)
   const activeFilterCount = appliedFilterCount + (params.get('zip') || params.get('lat') ? 1 : 0)
   const hasAppliedSearch = activeFilterCount > 0 || Boolean(params.get('q'))
+  const locationError = error instanceof SearchLocationError ? error.message : ''
+  const zipMessage = zipError ? 'Enter a five-digit ZIP code.'
+    : locationMode === 'zip' && zip === params.get('zip') ? locationError : ''
   const hasDraftLocation = locationMode === 'zip' && /^\d{5}$/.test(zip)
     || locationMode === 'coords' && Boolean(userCoords || params.get('lat'))
   const canClearDraft = Boolean(q || zip || locationMode === 'coords'
@@ -1560,15 +1628,15 @@ function SearchResults({ params }) {
               value={zip}
               onChange={handleZipChange}
               maxLength={5}
-              aria-invalid={zipError || undefined}
-              aria-describedby={zipError ? `${idPrefix}-zip-error` : undefined}
+              aria-invalid={zipMessage ? true : undefined}
+              aria-describedby={zipMessage ? `${idPrefix}-zip-error` : undefined}
             />
             <button type="button" className="finder-location-button" onClick={handleUseLocation} disabled={locLoading}>
               <Icon.location />
               <span>{locLoading ? 'Locating…' : 'Use my location'}</span>
             </button>
           </div>
-          {zipError && <p id={`${idPrefix}-zip-error`} className="finder-field-error" role="alert">Enter a five-digit ZIP code.</p>}
+          {zipMessage && <p id={`${idPrefix}-zip-error`} className="finder-field-error" role={zipError ? 'alert' : undefined}>{zipMessage}</p>}
           {locError && <p className="finder-field-error" role="alert">{locError}</p>}
           {locationMode === 'coords' && (
             <p className="finder-location-status" role="status">Current location selected. Apply filters to search nearby.</p>
@@ -1616,10 +1684,10 @@ function SearchResults({ params }) {
         </fieldset>
         <div className="finder-filter-groups">
           <FilterGroupMulti title="Activity type" options={unionActivityTypes(filterOptions.activityType, DEFAULT_FILTER_OPTIONS.activityType)} value={selType} onChange={setSelType} initialVisible={6} />
-          <FilterGroupMulti title="Intensity" options={unionIntensities(filterOptions.intensity, DEFAULT_FILTER_OPTIONS.intensity)} value={selIntensity} onChange={setSelIntensity} initialVisible={5} />
-          <FilterGroupMulti title="Cost" options={unionSortedStrings(filterOptions.cost, DEFAULT_FILTER_OPTIONS.cost)} value={selCost} onChange={setSelCost} initialVisible={5} />
-          <FilterGroupMulti title="Format" options={unionSortedStrings(filterOptions.format, DEFAULT_FILTER_OPTIONS.format)} value={selFormat} onChange={setSelFormat} initialVisible={5} />
-          <FilterGroupMulti title="Days of week" options={unionDaysOfWeek(filterOptions.daysOfWeek, DEFAULT_FILTER_OPTIONS.daysOfWeek)} value={selDays} onChange={setSelDays} initialVisible={7} />
+          <FilterGroupMulti compact title="Intensity" options={unionIntensities(filterOptions.intensity, DEFAULT_FILTER_OPTIONS.intensity)} value={selIntensity} onChange={setSelIntensity} initialVisible={5} />
+          <FilterGroupMulti compact title="Cost" options={unionSortedStrings(filterOptions.cost, DEFAULT_FILTER_OPTIONS.cost)} value={selCost} onChange={setSelCost} initialVisible={5} />
+          <FilterGroupMulti compact title="Format" options={unionSortedStrings(filterOptions.format, DEFAULT_FILTER_OPTIONS.format)} value={selFormat} onChange={setSelFormat} initialVisible={5} />
+          <FilterGroupMulti compact title="Days of week" options={unionDaysOfWeek(filterOptions.daysOfWeek, DEFAULT_FILTER_OPTIONS.daysOfWeek)} value={selDays} onChange={setSelDays} initialVisible={7} />
         </div>
       </div>
       <div className="finder-filter-actions">
@@ -1665,6 +1733,12 @@ function SearchResults({ params }) {
               {activeFilterCount > 0 && <span className="filter-badge" aria-label={`${activeFilterCount} active`}>{activeFilterCount}</span>}
             </button>
           </div>
+          <a href="#results-heading" className="skip-link finder-skip-results" onClick={event => {
+            event.preventDefault()
+            focusResultsHeading()
+          }}>
+            Skip to results
+          </a>
         </form>
       </header>
 
@@ -1690,12 +1764,21 @@ function SearchResults({ params }) {
         {/* Results */}
         <section className="finder-results" aria-labelledby="results-heading">
           <div className="finder-results-title">
-            <h2 id="results-heading" className="results-heading">
+            <h2 id="results-heading" className="results-heading" tabIndex={-1} ref={resultsHeadingRef}>
               {hasAppliedSearch ? 'Activities that match your search' : 'All activities'}
             </h2>
           </div>
           {loading ? (
             <div className="state-msg" role="status"><div className="spinner" aria-hidden="true"/><p>Loading activities…</p></div>
+          ) : locationError ? (
+            <div className="state-msg" role="alert">
+              <p><strong>{locationError}</strong></p>
+              <p>Enter another ZIP code or search statewide with your current filters.</p>
+              <div className="finder-location-recovery">
+                <button type="button" className="btn btn-primary" onClick={changeSearchZip}>Change ZIP code</button>
+                <button type="button" className="btn btn-outline" onClick={searchStatewide}>Search statewide</button>
+              </div>
+            </div>
           ) : error ? (
             <div className="state-msg state-msg-error" role="alert">
               <p><strong>We couldn't load activities right now.</strong></p>
@@ -1709,8 +1792,7 @@ function SearchResults({ params }) {
               <div aria-live="polite" aria-atomic="true">
                 <p className="results-meta">
                   <strong>{activities.length}</strong> {activities.length === 1 ? 'activity' : 'activities'} found
-                  {(params.get('lat') && params.get('lng')) ? ' near you' : params.get('zip') ? ` near ${params.get('zip')}` : ''}
-                  {((params.get('lat') && params.get('lng')) || params.get('zip')) && ` within ${params.get('distance') || DISTANCE_DEFAULT} mi`}
+                  {locationSummary && ` ${locationSummary}`}
                 </p>
               </div>
               {activeChips.length > 0 && (
@@ -1750,6 +1832,16 @@ function SearchResults({ params }) {
 }
 
 function ActivityCard({ activity: a }) {
+  const openResult = event => {
+    if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return
+    event.preventDefault()
+    const link = event.currentTarget
+    // Keep the return point on this specific finder history entry, including its filters.
+    const finderSelection = { id: a.id, top: link.getBoundingClientRect().top }
+    window.history.replaceState({ ...window.history.state, finderSelection }, '')
+    navigate(link.hash)
+    window.history.replaceState({ ...window.history.state, fromFinder: true }, '')
+  }
   const types = Array.isArray(a.type) ? a.type.join(' · ') : a.type
   const cost = a.costCategory || a.costDisplay
   const venue = a.format === 'Virtual' ? 'Online' : a.location
@@ -1766,7 +1858,7 @@ function ActivityCard({ activity: a }) {
       <div className="result-card-heading">
         {types && <p className="result-card-type">{types}</p>}
         <h2 className="card-name">
-          <a className="card-link" href={`#/activity/${a.id}`}>
+          <a id={`finder-result-${a.id}`} className="card-link" href={`#/activity/${a.id}`} onClick={openResult}>
             {a.name}<span className="sr-only"> — view details</span>
           </a>
         </h2>
@@ -1945,6 +2037,11 @@ function ActivityDetail({ id }) {
   const [copied, setCopied] = useState(false)
   const copyResetRef = useRef(null)
 
+  const backToResults = () => {
+    if (window.history.state?.fromFinder) window.history.back()
+    else navigate('#/search')
+  }
+
   useEffect(() => {
     let current = true
     setLoading(true)
@@ -1972,9 +2069,9 @@ function ActivityDetail({ id }) {
     <div className="state-msg state-msg-error" role="alert" style={{padding:'4rem'}}>
       <p><strong>We couldn't load this activity.</strong></p>
       <p style={{marginTop:'0.5rem',fontSize:'0.9rem'}}>The link may be out of date or the activity is no longer listed.</p>
-      <a className="state-msg-action" href="#/search">
+      <button type="button" className="state-msg-action" onClick={backToResults}>
         <Icon.back /> Back to search
-      </a>
+      </button>
     </div>
   )
   const a = activity
@@ -2038,10 +2135,7 @@ function ActivityDetail({ id }) {
     <div>
       <div className="detail-wrap listing-page">
         <div className="detail-topbar">
-          <button className="detail-back" onClick={() => {
-            // Preserve search context — go back if there's history, otherwise fall back to search
-            if (window.history.length > 1) { window.history.back() } else { navigate('#/search') }
-          }}>
+          <button className="detail-back" onClick={backToResults}>
             <Icon.back /> Back to results
           </button>
           <div className="detail-actions">
@@ -2908,7 +3002,12 @@ function DisclaimerModal({ onAccept }) {
     >
         <p className="disclaimer-brand">MN Parkinson’s Connect</p>
         <h2 id="disclaimer-title" tabIndex={-1} autoFocus>Before you explore</h2>
-        <div id="disclaimer-body" className="disclaimer-body">
+        <p className="disclaimer-summary">
+          Organizations provide these listings for general information. Listing a program here does not mean we endorse it.
+          Ask your healthcare provider which activities are right for you.
+        </p>
+        <details className="disclaimer-body">
+          <summary>Read the full notice</summary>
           <p>
             The information on this website, including listings and descriptions of exercise programs
             for persons with Parkinson's disease, is provided by the identified organization and is
@@ -2921,12 +3020,13 @@ function DisclaimerModal({ onAccept }) {
             quality of any program listed. Inclusion in the database does not imply competency,
             quality of services or endorsement by the site.
           </p>
-        </div>
+        </details>
+        <p className="disclaimer-acknowledgement">By continuing, you acknowledge this notice.</p>
         <button
           className="btn-accept"
           onClick={onAccept}
         >
-          I Understand — Continue
+          Continue to activities
         </button>
     </dialog>
   )
@@ -2980,7 +3080,9 @@ export default function App() {
   if (path === '/' || path === '') {
     page = <Home />
   } else if (path === '/search') {
-    page = <SearchResults params={params} />
+    const selection = window.history.state?.finderSelection
+    const returnSelection = selection && previousPath.current === `/activity/${selection.id}` ? selection : null
+    page = <SearchResults params={params} returnSelection={returnSelection} />
   } else if (path === '/submit') {
     page = <SubmitActivity />
   } else if (path.startsWith('/activity/')) {

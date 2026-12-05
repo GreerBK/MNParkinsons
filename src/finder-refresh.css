@@ -42,6 +42,15 @@
 
 .finder-page .search-header-inner {
   display: block;
+  position: relative;
+}
+
+.finder-skip-results {
+  top: 100%;
+}
+
+.finder-skip-results:focus-visible {
+  left: 0;
 }
 
 .finder-search-label,
@@ -149,6 +158,7 @@
 }
 
 .finder-location {
+  min-inline-size: 0;
   margin: 0;
   padding: 0 0 1.15rem;
   border: 0;
@@ -164,10 +174,12 @@
 
 .finder-location-inputs {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 0.5rem;
 }
 
 .finder-zip-input {
+  min-width: 0;
   width: 100%;
   min-height: 46px;
   padding: 0.65rem 0.8rem;
@@ -330,6 +342,7 @@
 }
 
 .finder-page .results-heading {
+  scroll-margin-top: 6rem;
   margin: 0.25rem 0 0;
   color: #193c1c;
   font-size: clamp(1.6rem, 3vw, 2rem);
@@ -366,6 +379,14 @@
   display: none;
 }
 
+.finder-location-recovery {
+  display: flex;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  margin-top: 1rem;
+}
+
 .finder-sheet::backdrop {
   background: rgb(15 35 19 / 0.58);
   backdrop-filter: blur(3px);
@@ -387,6 +408,8 @@
 }
 
 @media (max-width: 700px) {
+  .finder-page .results-heading { scroll-margin-top: 9rem; }
+
   .finder-page .search-header {
     padding: 1.8rem 1.1rem 1.5rem;
   }
@@ -432,6 +455,7 @@
     inset: 0 0 0 auto;
     display: block;
     width: min(430px, 100vw);
+    max-width: 100%;
     height: 100dvh;
     max-height: 100dvh;
     margin: 0 0 0 auto;
@@ -458,6 +482,25 @@
     overflow-y: auto;
     overscroll-behavior: contain;
     padding: 0.2rem 0.2rem 1rem 0;
+  }
+
+  .finder-sheet .filter-group {
+    min-inline-size: 0;
+  }
+
+  .finder-sheet .filter-group-compact {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 8rem), 1fr));
+    column-gap: 0.5rem;
+  }
+
+  .finder-sheet .filter-view-more {
+    grid-column: 1 / -1;
+  }
+
+  .finder-sheet .filter-option {
+    margin-inline: 0;
+    overflow-wrap: anywhere;
   }
 
   .finder-sheet .finder-filter-actions {

@@ -194,12 +194,17 @@
   font-size: clamp(1.04rem, 1.35vw, 1.18rem);
   line-height: 1.65;
 }
+.home-hero-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 1.25rem;
+  margin-top: 1.25rem;
+}
 .home-category-jump {
   display: inline-flex;
   align-items: center;
   gap: 0.35em;
   min-height: 44px;
-  margin-top: 1.8rem;
   color: var(--primary);
   font-size: 0.97rem;
   font-weight: 700;
@@ -268,7 +273,7 @@
 .home-location-action:hover:not(:disabled) { background: var(--primary-light); border-color: var(--primary); }
 .home-location-action:disabled { opacity: 0.7; cursor: wait; }
 .home-location-action svg { width: 18px; height: 18px; }
-.home-browse-all { display: inline-flex; align-items: center; gap: 0.35em; min-height: 44px; margin-top: 0.8rem; color: var(--primary); font-size: 0.9rem; font-weight: 700; }
+.home-browse-all { display: inline-flex; align-items: center; gap: 0.35em; min-height: 44px; color: var(--primary); font-size: 1rem; font-weight: 700; }
 .home-browse-all:hover { color: var(--primary-hover); }
 
 .home-categories { scroll-margin-top: 95px; padding: clamp(3rem, 5vw, 5rem) 1.5rem 5rem; }
@@ -320,11 +325,11 @@
   .site-brand-name { font-size: 1.08rem; }
   .site-nav-links { width: 100%; display: grid; grid-template-columns: 1fr 1fr; gap: 0.5rem; }
   .site-nav-link { padding: 0.55rem 0.65rem; font-size: 0.9rem; white-space: normal; text-align: center; }
-  .home-hero-inner { display: flex; flex-direction: column; align-items: stretch; gap: 2rem; min-height: 0; padding: 3.1rem 1.25rem 4.2rem; }
+  .home-hero-inner { display: flex; flex-direction: column; align-items: stretch; gap: 1.25rem; min-height: 0; padding: 2rem 1.25rem 4.2rem; }
   .home-hero-copy { max-width: 650px; }
   .home-hero-copy h1 { max-width: 570px; margin: 1rem 0; font-size: clamp(2.6rem, 8.5vw, 4rem); }
   .home-hero-wash { background: linear-gradient(180deg, rgba(247, 251, 245, 0.94), rgba(245, 250, 242, 0.85)); }
-  .home-category-jump { margin-top: 0.9rem; }
+  .home-hero-links { gap: 0 1rem; margin-top: 0.6rem; }
   .home-finder-card { max-width: 550px; width: 100%; }
   .home-categories { scroll-margin-top: 145px; padding: 3.25rem 1.25rem 4rem; }
   .home-category-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -333,7 +338,7 @@
 @media (max-width: 480px) {
   .site-brand-name small { display: none; }
   .site-nav-link { font-size: 0.88rem; }
-  .home-hero-inner { padding-top: 2.6rem; }
+  .home-hero-inner { padding-top: 1.5rem; }
   .home-hero-copy h1 { font-size: clamp(2.45rem, 10vw, 3.2rem); }
   .home-hero-copy > p { font-size: 1rem; }
   .home-finder-card { padding: 1.3rem; border-radius: 20px; }

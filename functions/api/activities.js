@@ -122,6 +122,7 @@ export async function onRequestGet(context) {
   const matches = records.filter(({ fields: f = {} }) => {
     if (q && !(
       includesCI(f[FIELDS.name], q) ||
+      includesCI(f[FIELDS.activityType], q) ||
       includesCI(f[FIELDS.location], q) ||
       includesCI(f[FIELDS.address], q)
     )) return false
