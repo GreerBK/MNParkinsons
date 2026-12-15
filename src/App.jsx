@@ -1010,7 +1010,7 @@ function Nav() {
           aria-label="MN Parkinson's Connect home"
           aria-current={onHome ? 'page' : undefined}
         >
-          MN <span>Parkinson's Connect</span>
+          <img src="/mnpc-logo.svg" width="180" height="63" alt="MN Parkinson’s Connect" />
         </a>
         <div className="nav-links">
           <a
@@ -1037,7 +1037,7 @@ function Nav() {
 function SiteFooter() {
   return (
     <footer>
-      <strong>MN Parkinson's Connect</strong> — Helping you connect with community.<br />
+      <strong>MN Parkinson's Connect</strong> — Made for us. By us.<br />
       {/* TODO: add a real contact email here when one is set up */}
       <span className="footer-line">
         Know of an activity we're missing? <a href="#/submit">Submit an activity</a>.
@@ -1055,7 +1055,7 @@ function SiteFooter() {
 
 // Ambient hero video. Mounting waits for the window 'load' event so the
 // ~8 MB file never competes with fonts, scripts, or activity data — the
-// gradient backdrop shows until then. Skipped entirely for visitors with
+// tulip poster shows until then. Skipped entirely for visitors with
 // data-saver enabled (the caller already skips it for reduced motion).
 function HeroVideo() {
   const [ready, setReady] = useState(() => document.readyState === 'complete')
@@ -1098,7 +1098,6 @@ function HeroVideo() {
           onCanPlay={e => e.currentTarget.classList.add('can-play')}
         />
       </div>
-      <div className="hero-overlay" aria-hidden="true" />
       {/* WCAG 2.2.2 — auto-playing motion needs a visible way to stop it */}
       <button
         type="button"
@@ -1112,11 +1111,20 @@ function HeroVideo() {
   )
 }
 
+// Use the same visible listings as the category total. Leave the number
+// out until we have data, and never round up to the next ten.
+function activityWays(count) {
+  if (!count) return 'ways'
+  if (count === 1) return '1 way'
+  return count < 10 ? `${count} ways` : `${Math.floor(count / 10) * 10}+ ways`
+}
+
 function Home() {
   const [zip, setZip] = useState('')
   const [types, setTypes] = useState([])
   const [typeEmojis, setTypeEmojis] = useState({})
   const [activityCount, setActivityCount] = useState(null)
+  const [catalogError, setCatalogError] = useState(false)
   const { coords: userCoords, loading: locLoading, error: locError, requestLocation } = useUserLocation()
   const [prefersReducedMotion, setPrefersReducedMotion] = useState(() =>
     typeof window !== 'undefined' && typeof window.matchMedia === 'function'
@@ -1144,7 +1152,8 @@ function Home() {
     navigate(`#/search?${p.toString()}`)
   }, [userCoords])
 
-  useEffect(() => {
+  const loadCatalog = useCallback(() => {
+    setCatalogError(false)
     fetchCatalog().then(acts => {
       const seen = new Set()
       const emojis = {}
@@ -1162,8 +1171,10 @@ function Home() {
       setTypes(unionActivityTypes([...seen]))
       setTypeEmojis(emojis)
       setActivityCount(acts.length)
-    }).catch(() => {})
+    }).catch(() => setCatalogError(true))
   }, [])
+
+  useEffect(loadCatalog, [loadCatalog])
 
   const handleSearch = (e) => {
     e.preventDefault()
@@ -1197,53 +1208,46 @@ function Home() {
     <div>
       <section className="hero">
         {!prefersReducedMotion && <HeroVideo />}
+        <div className="hero-overlay" aria-hidden="true" />
         <div className="hero-content">
-          <div className="hero-eyebrow">Helping you connect with community</div>
-          <h1>Find Your <em>Community</em> in Minnesota</h1>
-          <p>Connecting people with Parkinson's and their caregivers to local activities, support groups, and resources across the state.</p>
+          <div className="hero-eyebrow">MADE FOR US. BY US.</div>
+          <h1>Keep going. <em>Keep growing.</em></h1>
+          <p>Discover {activityWays(activityCount)} to move, connect, and find support within Minnesota’s Parkinson’s community.</p>
 
           <form className="search-box" onSubmit={handleSearch}>
-          <label className="sr-only" htmlFor="home-zip">
-            Zip code
-          </label>
-          <input
-            id="home-zip"
-            className="zip-input"
-            type="text"
-            inputMode="numeric"
-            pattern="\d*"
-            placeholder="Zip Code"
-            autoComplete="postal-code"
-            value={zip}
-            onChange={e => setZip(e.target.value)}
-            maxLength={5}
-          />
-          <button
-            type="button"
-            onClick={requestLocation}
-            disabled={locLoading}
-            className="btn-loc"
-            aria-describedby={locError ? 'home-loc-error' : undefined}
-          >
-            <span className="btn-loc-icon" aria-hidden="true">{locLoading ? <span className="btn-loc-spinner" /> : <Icon.location />}</span>
-            {/* On phones the label shortens to "Near me" so zip, location and
-                Search still fit on one row (CSS swaps the two spans). */}
-            <span className="btn-loc-label">
-              {locLoading ? 'Locating…' : (
-                <>
-                  <span className="btn-loc-label-full">Use my location</span>
-                  <span className="btn-loc-label-short">Near me</span>
-                </>
-              )}
-            </span>
-          </button>
-          {locError && (
-            <span id="home-loc-error" className="loc-error" role="alert">
-              {locError}
-            </span>
-          )}
-          <button type="submit" className="btn btn-primary">Search</button>
-        </form>
+            <label className="sr-only" htmlFor="home-zip">ZIP code</label>
+            <input
+              id="home-zip"
+              className="zip-input"
+              type="text"
+              inputMode="numeric"
+              pattern="\d{5}"
+              title="Enter a five-digit ZIP code or leave blank to browse all activities."
+              placeholder="ZIP Code"
+              autoComplete="postal-code"
+              value={zip}
+              onChange={e => setZip(e.target.value)}
+              maxLength={5}
+            />
+            <button
+              type="button"
+              onClick={requestLocation}
+              disabled={locLoading}
+              className="btn-loc"
+              aria-describedby={locError ? 'home-loc-error' : undefined}
+            >
+              <span className="btn-loc-icon" aria-hidden="true">{locLoading ? <span className="btn-loc-spinner" /> : <Icon.location />}</span>
+              {locLoading ? 'Locating…' : 'Use My Location'}
+            </button>
+            {locError && (
+              <span id="home-loc-error" className="loc-error" role="alert">
+                {locError}. Try entering a ZIP code instead.
+              </span>
+            )}
+            <button type="submit" className="btn btn-primary">
+              LET'S GO!<span className="sr-only"> Find activities</span>
+            </button>
+          </form>
 
           {/* Scroll cue: the other way in, and a sign that the page goes on below the hero */}
           <button type="button" className="hero-scroll" onClick={scrollToCategories}>
@@ -1260,7 +1264,14 @@ function Home() {
         {activityCount > 0 && (
           <p className="categories-sub">{activityCount} {activityCount === 1 ? 'activity' : 'activities'} across Minnesota</p>
         )}
-        {types.length > 0 ? (
+        {catalogError ? (
+          <div className="state-msg state-msg-error" role="alert">
+            <p>We couldn’t load the activity list.</p>
+            <button type="button" className="btn btn-primary" onClick={loadCatalog}>Try again</button>
+          </div>
+        ) : activityCount === null ? (
+          <div className="state-msg" role="status"><div className="spinner" aria-hidden="true" /><p>Loading categories…</p></div>
+        ) : types.length > 0 ? (
           <div className="cat-grid">
             {types.map(type => (
               <button
@@ -1276,7 +1287,7 @@ function Home() {
             ))}
           </div>
         ) : (
-          <div className="state-msg" role="status"><div className="spinner" aria-hidden="true" /><p>Loading categories…</p></div>
+          <p className="state-msg" role="status">No categories are available right now.</p>
         )}
       </section>
 
