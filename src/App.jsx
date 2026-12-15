@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react'
 import MN_ZIP_COORDS from './mnZipCoords'
+import CategoryIcon from './CategoryIcon'
 
 // ─────────────────────────────────────────────
 // CONFIG
@@ -462,7 +463,7 @@ function useUserLocation() {
       { timeout: 10000 }
     )
   }, [])
-  return { coords, loading, error, requestLocation }
+  return { coords, loading, error, requestLocation, clearError: () => setError(null) }
 }
 
 // ─────────────────────────────────────────────
@@ -947,27 +948,6 @@ const Icon = {
   ),
 }
 
-// Auto-match category names to emojis via keyword matching
-// Works with any category from Airtable — no hardcoding needed
-const EMOJI_KEYWORDS = [
-  [/\bevents?\b|festival|fundrais|expo|symposium/i, '📅'],
-  [/box/i, '🥊'], [/yoga/i, '🧘'], [/exercis|workout|fitness|gym/i, '🏋️'],
-  [/support|group|community/i, '🤝'], [/danc/i, '💃'], [/cycl|bik/i, '🚴'],
-  [/swim|aqua|pool|water/i, '🏊'], [/walk|hik/i, '🚶'], [/tai.?chi|qigong/i, '🧎'],
-  [/pilates|stretch/i, '🤸'], [/music|sing|choir/i, '🎵'], [/art|paint|craft/i, '🎨'],
-  [/speech|voice|talk/i, '🗣️'], [/meditat|mindful/i, '🧠'], [/garden/i, '🌱'],
-  [/row/i, '🚣'], [/climb/i, '🧗'], [/run|jog/i, '🏃'], [/martial|karate|judo/i, '🥋'],
-  [/tennis|racquet|pickleball/i, '🎾'], [/golf/i, '⛳'], [/horse|equine|equestrian/i, '🐴'],
-  [/cook|nutrition|food/i, '🍳'], [/read|book/i, '📚'], [/tech|computer/i, '💻'],
-  [/game|play/i, '🎲'], [/photo/i, '📷'], [/volunt/i, '❤️'], [/social|meet/i, '👋'],
-]
-function getCategoryEmoji(name) {
-  for (const [pattern, emoji] of EMOJI_KEYWORDS) {
-    if (pattern.test(name)) return emoji
-  }
-  return '✨' // friendly fallback for unmatched categories
-}
-
 function ScrollToTop() {
   const [visible, setVisible] = useState(false)
   useEffect(() => {
@@ -993,7 +973,7 @@ function ScrollToTop() {
 // ─────────────────────────────────────────────
 // NAV
 // ─────────────────────────────────────────────
-function Nav() {
+function Nav({ onBackToTop }) {
   // Use anchor tags (semantically correct for navigation) and mark the active
   // page with aria-current="page" so screen readers announce "you are here".
   const hash = useRoute()
@@ -1009,6 +989,7 @@ function Nav() {
           className="nav-logo"
           aria-label="MN Parkinson's Connect home"
           aria-current={onHome ? 'page' : undefined}
+          onClick={onHome ? onBackToTop : undefined}
         >
           <img src="/mnpc-logo.svg" width="180" height="63" alt="MN Parkinson’s Connect" />
         </a>
@@ -1059,7 +1040,8 @@ function SiteFooter() {
 // data-saver enabled (the caller already skips it for reduced motion).
 function HeroVideo() {
   const [ready, setReady] = useState(() => document.readyState === 'complete')
-  const [paused, setPaused] = useState(false)
+  const [paused, setPaused] = useState(true)
+  const [failed, setFailed] = useState(false)
   const videoRef = useRef(null)
 
   useEffect(() => {
@@ -1070,18 +1052,13 @@ function HeroVideo() {
     return () => window.removeEventListener('load', onLoad)
   }, [ready])
 
-  if (!ready || navigator.connection?.saveData) return null
+  if (!ready || failed || navigator.connection?.saveData) return null
 
   const toggle = () => {
     const v = videoRef.current
     if (!v) return
-    if (v.paused) {
-      v.play().catch(() => {})
-      setPaused(false)
-    } else {
-      v.pause()
-      setPaused(true)
-    }
+    if (v.paused) v.play().catch(() => setPaused(true))
+    else v.pause()
   }
 
   return (
@@ -1095,6 +1072,9 @@ function HeroVideo() {
           loop
           playsInline
           disablePictureInPicture
+          onPlay={() => setPaused(false)}
+          onPause={() => setPaused(true)}
+          onError={() => setFailed(true)}
           onCanPlay={e => e.currentTarget.classList.add('can-play')}
         />
       </div>
@@ -1119,13 +1099,14 @@ function activityWays(count) {
   return count < 10 ? `${count} ways` : `${Math.floor(count / 10) * 10}+ ways`
 }
 
-function Home() {
+function Home({ onBackToTop }) {
   const [zip, setZip] = useState('')
+  const [zipError, setZipError] = useState(false)
   const [types, setTypes] = useState([])
   const [typeEmojis, setTypeEmojis] = useState({})
   const [activityCount, setActivityCount] = useState(null)
   const [catalogError, setCatalogError] = useState(false)
-  const { coords: userCoords, loading: locLoading, error: locError, requestLocation } = useUserLocation()
+  const { coords: userCoords, loading: locLoading, error: locError, requestLocation, clearError } = useUserLocation()
   const [prefersReducedMotion, setPrefersReducedMotion] = useState(() =>
     typeof window !== 'undefined' && typeof window.matchMedia === 'function'
       ? window.matchMedia('(prefers-reduced-motion: reduce)').matches
@@ -1133,7 +1114,6 @@ function Home() {
   )
   const categoriesHeadingRef = useRef(null)
 
-  // When user allows location on home, go straight to search with "near you"
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
     const media = window.matchMedia('(prefers-reduced-motion: reduce)')
@@ -1198,7 +1178,8 @@ function Home() {
     const heading = categoriesHeadingRef.current
     if (!heading) return
     const section = heading.closest('section') || heading
-    const navHeight = document.querySelector('nav')?.getBoundingClientRect().height || 0
+    const nav = document.querySelector('nav')
+    const navHeight = nav && getComputedStyle(nav).position === 'sticky' ? nav.offsetHeight : 0
     const top = section.getBoundingClientRect().top + window.scrollY - navHeight
     heading.focus({ preventScroll: true })
     window.scrollTo({ top, behavior: prefersReducedMotion ? 'auto' : 'smooth' })
@@ -1214,32 +1195,50 @@ function Home() {
           <h1>Keep going. <em>Keep growing.</em></h1>
           <p>Discover {activityWays(activityCount)} to move, connect, and find support within Minnesota’s Parkinson’s community.</p>
 
-          <form className="search-box" onSubmit={handleSearch}>
-            <label className="sr-only" htmlFor="home-zip">ZIP code</label>
-            <input
-              id="home-zip"
-              className="zip-input"
-              type="text"
-              inputMode="numeric"
-              pattern="\d{5}"
-              title="Enter a five-digit ZIP code or leave blank to browse all activities."
-              placeholder="ZIP Code"
-              autoComplete="postal-code"
-              value={zip}
-              onChange={e => setZip(e.target.value)}
-              maxLength={5}
-            />
+          <form className="search-box" role="search" onSubmit={handleSearch}>
+            <label className="zip-field" htmlFor="home-zip">
+              ZIP Code
+              <input
+                id="home-zip"
+                type="text"
+                inputMode="numeric"
+                pattern="\d{5}"
+                placeholder="e.g. 55401"
+                autoComplete="postal-code"
+                value={zip}
+                aria-invalid={zipError}
+                aria-describedby={zipError ? 'home-zip-error' : undefined}
+                onInvalid={e => {
+                  e.preventDefault()
+                  setZipError(true)
+                  e.currentTarget.focus()
+                }}
+                onChange={e => {
+                  setZip(e.target.value)
+                  setZipError(false)
+                  clearError()
+                }}
+                maxLength={5}
+              />
+            </label>
             <button
               type="button"
-              onClick={requestLocation}
+              onClick={() => {
+                setZipError(false)
+                requestLocation()
+              }}
               disabled={locLoading}
               className="btn-loc"
-              aria-describedby={locError ? 'home-loc-error' : undefined}
+              aria-describedby={locError && !zipError ? 'home-loc-error' : undefined}
             >
               <span className="btn-loc-icon" aria-hidden="true">{locLoading ? <span className="btn-loc-spinner" /> : <Icon.location />}</span>
               {locLoading ? 'Locating…' : 'Use My Location'}
             </button>
-            {locError && (
+            {zipError ? (
+              <span id="home-zip-error" className="loc-error" role="alert">
+                Enter a five-digit ZIP code or leave it blank to see all activities.
+              </span>
+            ) : locError && (
               <span id="home-loc-error" className="loc-error" role="alert">
                 {locError}. Try entering a ZIP code instead.
               </span>
@@ -1281,13 +1280,23 @@ function Home() {
                 aria-label={type.trim().toLowerCase() === 'events' ? 'See upcoming events' : `Find ${type} activities`}
                 onClick={() => navigate(`#/search?type=${encodeURIComponent(type)}`)}
               >
-                <span className="cat-card-icon" aria-hidden="true">{typeEmojis[type] || getCategoryEmoji(type)}</span>
-                {type}
+                <span className="cat-card-icon" aria-hidden="true">
+                  {typeEmojis[type] || <CategoryIcon name={type} />}
+                </span>
+                <span>{type}</span>
               </button>
             ))}
           </div>
         ) : (
           <p className="state-msg" role="status">No categories are available right now.</p>
+        )}
+        {types.length > 0 && (
+          <button type="button" className="back-to-top" onClick={onBackToTop}>
+            Back to top
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M12 20V4m-7 7 7-7 7 7" />
+            </svg>
+          </button>
         )}
       </section>
 
@@ -1433,7 +1442,7 @@ function SearchResults({ params }) {
   const [error, setError] = useState(null)
   const [filterOptions, setFilterOptions] = useState(EMPTY_FILTER_OPTIONS)
   const [showFilters, setShowFilters] = useState(false)
-  const { coords: userCoords, loading: locLoading, error: locError, requestLocation } = useUserLocation()
+  const { coords: userCoords, loading: locLoading, error: locError, requestLocation, clearError } = useUserLocation()
 
   // filter state (multi-select as arrays)
   const [q, setQ] = useState(params.get('q') || '')
@@ -1464,12 +1473,11 @@ function SearchResults({ params }) {
       const zipParam = normalizeZip(params.get('zip')) || undefined
       const latP = params.get('lat')
       const lngP = params.get('lng')
-      const coordsFromUrl = (latP != null && lngP != null) ? (() => {
+      const coords = (latP != null && lngP != null) ? (() => {
         const a = parseFloat(latP)
         const b = parseFloat(lngP)
         return (!isNaN(a) && !isNaN(b)) ? [a, b] : null
       })() : null
-      const coords = userCoords || coordsFromUrl
       const hasLocation = zipParam || coords
       const data = await fetchActivities({
         q: params.get('q') || undefined,
@@ -1488,7 +1496,7 @@ function SearchResults({ params }) {
     } finally {
       setLoading(false)
     }
-  }, [params.toString(), userCoords?.join(',')])
+  }, [params.toString()])
 
   useEffect(() => { load() }, [load])
 
@@ -1542,29 +1550,37 @@ function SearchResults({ params }) {
     setMaxDistance(hasLocation ? (d != null && !isNaN(n) && n >= DISTANCE_MIN && n <= DISTANCE_MAX ? n : DISTANCE_DEFAULT) : null)
   }, [params.toString()])
 
-  const applyFilters = (closePanel = true) => {
+  const handleZipChange = (event) => {
+    clearError()
+    setZip(event.target.value)
+  }
+
+  const applyFilters = (closePanel = true, newCoords = null) => {
     const p = new URLSearchParams()
     const zipTrimmed = (zip && String(zip).trim()) || ''
     const zipValid = normalizeZip(zipTrimmed)
+    // Don't let the debounced URL update erase a ZIP while it is being typed.
+    if (zipTrimmed && !zipValid && !newCoords) {
+      if (closePanel) document.getElementById(showFilters ? 'filter-zip' : 'search-zip')?.reportValidity()
+      return
+    }
     const qTrimmed = (q && String(q).trim()) || ''
     if (qTrimmed) p.set('q', qTrimmed)
-    // Location precedence: this component's own geolocation, else a lat/lng
-    // that arrived via the URL (e.g. "Use my location" on the home page),
-    // else a typed zip. Without the URL fallback, rebuilding the query here
-    // would silently drop the user's "near me" location.
+    // The latest explicit choice replaces the other location. Both the
+    // results and their heading then read the same location from the URL.
     const urlLat = params.get('lat')
     const urlLng = params.get('lng')
-    if (userCoords) {
-      p.set('lat', String(userCoords[0]))
-      p.set('lng', String(userCoords[1]))
+    if (newCoords) {
+      p.set('lat', String(newCoords[0]))
+      p.set('lng', String(newCoords[1]))
       p.set('distance', String(maxDistance ?? DISTANCE_DEFAULT))
+    } else if (zipValid) {
+      p.set('zip', zipValid)
+      if (maxDistance != null) p.set('distance', String(maxDistance))
     } else if (urlLat && urlLng) {
       p.set('lat', urlLat)
       p.set('lng', urlLng)
       p.set('distance', String(maxDistance ?? DISTANCE_DEFAULT))
-    } else {
-      if (zipValid) p.set('zip', zipValid)
-      if (maxDistance != null && zipValid) p.set('distance', String(maxDistance))
     }
     if (selType.length) p.set('type', selType.join(','))
     if (selIntensity.length) p.set('intensity', selIntensity.join(','))
@@ -1583,6 +1599,10 @@ function SearchResults({ params }) {
     navigate(`#/search?${next}`)
     if (closePanel) setShowFilters(false)
   }
+
+  useEffect(() => {
+    if (userCoords) applyFilters(false, userCoords)
+  }, [userCoords])
 
   // Auto-apply when checkbox filters change (results update immediately)
   const didMountFilters = useRef(false)
@@ -1633,7 +1653,7 @@ function SearchResults({ params }) {
 
   const clearFilters = () => {
     setSelType([]); setSelIntensity([]); setSelCost([])
-    setSelFormat([]); setSelDays([]); setZip(''); setQ('')
+    setSelFormat([]); setSelDays([]); setZip(params.get('zip') || ''); setQ('')
     setMaxDistance((params.get('zip') || params.get('lat')) ? DISTANCE_DEFAULT : null)
     const keep = new URLSearchParams()
     if (params.get('zip')) keep.set('zip', params.get('zip'))
@@ -1671,7 +1691,7 @@ function SearchResults({ params }) {
             id="search-q"
             className="q-input"
             type="search"
-            placeholder="Search activities (e.g. boxing, yoga)…"
+            placeholder="Search activities or places"
             value={q}
             onChange={e => setQ(e.target.value)}
             autoComplete="off"
@@ -1684,11 +1704,12 @@ function SearchResults({ params }) {
             className="zip"
             type="text"
             inputMode="numeric"
-            pattern="\d*"
-            placeholder="Zip Code"
+            pattern="\d{5}"
+            title="Enter a five-digit ZIP code or leave it blank."
+            placeholder="ZIP Code"
             autoComplete="postal-code"
             value={zip}
-            onChange={e => setZip(e.target.value)}
+            onChange={handleZipChange}
             maxLength={5}
             aria-describedby={locError ? 'search-loc-error' : undefined}
           />
@@ -1696,7 +1717,7 @@ function SearchResults({ params }) {
             type="button"
             onClick={requestLocation}
             disabled={locLoading}
-            className="btn-loc btn-loc-compact"
+            className="btn-loc"
             aria-describedby={locError ? 'search-loc-error' : undefined}
           >
             <span className="btn-loc-icon" aria-hidden="true">{locLoading ? <span className="btn-loc-spinner" /> : <Icon.location />}</span>
@@ -1753,11 +1774,12 @@ function SearchResults({ params }) {
               type="text"
               className="filter-zip-input"
               inputMode="numeric"
-              pattern="\d*"
-              placeholder="Your zip code"
+              pattern="\d{5}"
+              title="Enter a five-digit ZIP code or leave it blank."
+              placeholder="Your ZIP code"
               autoComplete="postal-code"
               value={zip}
-              onChange={e => setZip(e.target.value)}
+              onChange={handleZipChange}
               maxLength={5}
               aria-describedby={locError ? 'filter-loc-error' : undefined}
             />
@@ -1773,7 +1795,7 @@ function SearchResults({ params }) {
               </button>
             </div>
               {locError && <span id="filter-loc-error" className="loc-error" role="alert">{locError}</span>}
-            {((zip && /^\d{5}$/.test(zip)) || userCoords || params.get('lat')) && (
+            {(normalizeZip(zip) || params.get('lat')) && (
             <>
               <div className="distance-slider-label">Within <strong>{maxDistance ?? DISTANCE_DEFAULT} miles</strong></div>
               <div className="distance-slider-wrap">
@@ -1806,7 +1828,7 @@ function SearchResults({ params }) {
             )}
           </fieldset>
 
-          <button className="btn btn-primary" style={{width:'100%',marginTop:'1rem'}} onClick={applyFilters}>
+          <button className="btn btn-primary" style={{width:'100%',marginTop:'1rem'}} onClick={() => applyFilters()}>
             Apply Filters
           </button>
         </aside>
@@ -3147,8 +3169,10 @@ function DisclaimerModal({ onAccept }) {
   const modalRef = useRef(null)
 
   useEffect(() => {
-    // Move focus to the accept button so keyboard users start in the modal
-    if (btnRef.current) btnRef.current.focus()
+    // Start at the top of long notices so the opening paragraphs stay visible.
+    const modal = modalRef.current
+    if (modal.scrollHeight > modal.clientHeight) modal.focus({ preventScroll: true })
+    else btnRef.current.focus({ preventScroll: true })
     // Prevent background scrolling while the modal is up
     const prevOverflow = document.body.style.overflow
     document.body.style.overflow = 'hidden'
@@ -3168,7 +3192,7 @@ function DisclaimerModal({ onAccept }) {
       if (focusables.length === 0) return
       const first = focusables[0]
       const last = focusables[focusables.length - 1]
-      if (e.shiftKey && document.activeElement === first) {
+      if (e.shiftKey && (document.activeElement === first || document.activeElement === modalRef.current)) {
         e.preventDefault()
         last.focus()
       } else if (!e.shiftKey && document.activeElement === last) {
@@ -3191,14 +3215,8 @@ function DisclaimerModal({ onAccept }) {
       aria-labelledby="disclaimer-title"
       aria-describedby="disclaimer-body"
     >
-      <div ref={modalRef} className="disclaimer-modal">
-        <div className="disclaimer-icon" aria-hidden="true">
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-            <circle cx="12" cy="12" r="10"/>
-            <line x1="12" y1="16" x2="12" y2="12"/>
-            <line x1="12" y1="8" x2="12.01" y2="8"/>
-          </svg>
-        </div>
+      <div ref={modalRef} className="disclaimer-modal" tabIndex="-1">
+        <img src="/mnpc-logo.svg" width="144" height="50" alt="MN Parkinson’s Connect" />
         <h2 id="disclaimer-title">Important Notice</h2>
         <div id="disclaimer-body" className="disclaimer-body">
           <p>
@@ -3239,15 +3257,15 @@ export default function App() {
     setDisclaimerAccepted(true)
   }, [])
 
-  // Move focus to main on every route change so screen-reader users
-  // start at the new page content (not stuck on the previous page's
-  // last-focused element). Also fires once after the disclaimer is
-  // dismissed so users land in the content, not at document.body.
+  // Moving between pages starts at main. Query changes must leave focus
+  // and scroll position alone while someone is typing or filtering.
+  const focusMain = useCallback(() => {
+    mainRef.current?.focus({ preventScroll: true })
+    window.scrollTo({ top: 0, behavior: 'instant' })
+  }, [])
   useEffect(() => {
-    if (disclaimerAccepted && mainRef.current) {
-      mainRef.current.focus({ preventScroll: true })
-    }
-  }, [hash, disclaimerAccepted])
+    if (disclaimerAccepted) focusMain()
+  }, [path, disclaimerAccepted, focusMain])
 
   // WCAG 2.4.2 — update page title on route change
   useEffect(() => {
@@ -3268,9 +3286,7 @@ export default function App() {
   }
 
   let page
-  if (path === '/' || path === '') {
-    page = <Home />
-  } else if (path === '/search') {
+  if (path === '/search') {
     page = <SearchResults params={params} />
   } else if (path === '/submit') {
     page = <SubmitActivity />
@@ -3278,15 +3294,19 @@ export default function App() {
     const id = path.replace('/activity/', '')
     page = <ActivityDetail id={id} />
   } else {
-    page = <Home />
+    page = <Home onBackToTop={focusMain} />
   }
 
   return (
     <>
-      <a href="#main-content" className="skip-link">
+      <a href="#main-content" className="skip-link" onClick={e => {
+        // The hash belongs to the router, including on the search page.
+        e.preventDefault()
+        focusMain()
+      }}>
         Skip to main content
       </a>
-      <Nav />
+      <Nav onBackToTop={focusMain} />
       <main
         id="main-content"
         ref={mainRef}
@@ -3294,7 +3314,7 @@ export default function App() {
       >
         {page}
       </main>
-      <ScrollToTop />
+      {path !== '/' && <ScrollToTop />}
     </>
   )
 }
